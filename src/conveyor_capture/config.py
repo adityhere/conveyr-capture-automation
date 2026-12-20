@@ -64,7 +64,7 @@ class VideoConfig:
 
 @dataclass
 class SourceConfig:
-    type: str = "screen"
+    type: str = "camera"
     camera: CameraConfig = field(default_factory=CameraConfig)
     screen: ScreenConfig = field(default_factory=ScreenConfig)
     video: VideoConfig = field(default_factory=VideoConfig)
@@ -96,9 +96,41 @@ class DetectionConfig:
     # Frames a label must be seen in before it can trigger.
     min_frames: int = 2
     # Largest move between frames, as a fraction of the zone diagonal.
-    max_jump: float = 0.35
+    max_jump: float = 0.2
     # Seconds a label may go unseen before its track ends.
     track_timeout: float = 0.7
+
+
+@dataclass
+class DeblurConfig:
+    # Second attempt on barcodes that are found but too blurred to decode:
+    # sharpening, then motion deblurring along the belt direction.
+    # Needs detection.detect_undecoded: true (that is how blurred barcodes are found).
+    enabled: bool = True
+    min_length: int = 2
+    max_length: int = 24          # longest motion smear (px) to try
+    noise_levels: list = field(default_factory=lambda: [0.003, 0.01, 0.03])
+    time_budget_ms: float = 20.0  # per frame; the search continues on the next frames
+    max_regions: int = 6          # blurred barcodes tried per frame
+
+
+@dataclass
+class BestImageConfig:
+    # Score every frame of each label (barcodes decoded, fully in view, sharpness,
+    # centred) and keep the best one. Saved when the label leaves the view.
+    enabled: bool = True
+    save: bool = True             # save into <logging.dir>/best/<date>/ for comparison
+    crop: str = "label"           # label | zone | full
+    crop_margin: float = 0.4      # extra space around the label, fraction of its size
+    deblurred_copy: bool = True   # also save a deblurred copy if some barcodes did not decode
+    format: str = "jpg"           # jpg | png
+    quality: int = 95
+    target_pos: float = 0.5       # preferred label position in the zone (0 entry - 1 exit)
+    # Folder the OCR application watches. When set, the best image of every captured
+    # label is ALSO delivered there - only in auto mode, never in shadow mode or paused.
+    output_dir: Optional[str] = None
+    deliver: str = "original"     # original | deblurred | auto (deblurred only if it decodes more)
+    sidecar_json: bool = False    # write <image>.json with the barcode values next to it
 
 
 @dataclass
@@ -190,6 +222,8 @@ class Config:
     source: SourceConfig = field(default_factory=SourceConfig)
     zone: ZoneConfig = field(default_factory=ZoneConfig)
     detection: DetectionConfig = field(default_factory=DetectionConfig)
+    deblur: DeblurConfig = field(default_factory=DeblurConfig)
+    best_image: BestImageConfig = field(default_factory=BestImageConfig)
     dedupe: DedupeConfig = field(default_factory=DedupeConfig)
     trigger: TriggerConfig = field(default_factory=TriggerConfig)
     manual: ManualConfig = field(default_factory=ManualConfig)
@@ -259,6 +293,14 @@ def validate(cfg: Config) -> None:
     check(cfg.detection.scale > 0, "detection.scale must be > 0")
     check(cfg.detection.min_frames >= 1, "detection.min_frames must be >= 1")
     check(0 < cfg.detection.max_jump <= 2, "detection.max_jump must be in (0, 2]")
+    d = cfg.deblur
+    check(2 <= d.min_length <= d.max_length <= 80, "deblur lengths must satisfy 2 <= min_length <= max_length <= 80")
+    check(bool(d.noise_levels) and all(n > 0 for n in d.noise_levels), "deblur.noise_levels must be positive numbers")
+    b = cfg.best_image
+    check(b.crop in ("label", "zone", "full"), "best_image.crop must be label, zone or full")
+    check(b.format in ("jpg", "png"), "best_image.format must be jpg or png")
+    check(b.deliver in ("original", "deblurred", "auto"), "best_image.deliver must be original, deblurred or auto")
+    check(b.crop_margin >= 0, "best_image.crop_margin must be >= 0")
     if cfg.source.type == "video":
         check(bool(cfg.source.video.path), "source.video.path is required for a video source")
     t = cfg.trigger

@@ -9,6 +9,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from conveyor_capture.bestframe import BestFrameKeeper
 from conveyor_capture.config import Config
 from conveyor_capture.detector import BarcodeDetector, clamp_rect
 from conveyor_capture.grouping import group_detections
@@ -27,7 +28,8 @@ class FrameResult:
 class Pipeline:
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        self.detector = BarcodeDetector(cfg.detection)
+        self.detector = BarcodeDetector(cfg.detection, cfg.deblur, cfg.zone.direction)
+        self.best = BestFrameKeeper(cfg.best_image) if cfg.best_image.enabled else None
         self.tracker: Optional[Tracker] = None
         self._shape: Optional[tuple] = None
 
@@ -42,6 +44,10 @@ class Pipeline:
             self._shape = shape
 
     @property
+    def deblurrer(self):
+        return self.detector.deblurrer
+
+    @property
     def zone_rect(self) -> Optional[tuple]:
         return self.tracker.zone_rect if self.tracker else None
 
@@ -51,6 +57,9 @@ class Pipeline:
         dets = self.detector.detect(frame, self.tracker.zone_rect)
         groups = group_detections(dets, self.cfg.detection.group_gap_factor)
         events = self.tracker.update(groups, t)
+        groups = self.tracker.last_groups  # split labels joined; assignments refer to this list
+        if self.best is not None:
+            self.best.update(frame, groups, self.tracker.assignments, self.tracker, t)
         return FrameResult(t, dets, groups, events, (time.perf_counter() - started) * 1000)
 
     def manual_press(self, t: float) -> Optional[Event]:
@@ -79,9 +88,11 @@ def draw_overlay(frame: np.ndarray, pipeline: Pipeline, result: Optional[FrameRe
     if result is not None:
         for d in result.detections:
             x0, y0, x1, y1 = (int(v) for v in d.box)
-            cv2.rectangle(img, (x0, y0), (x1, y1), (0, 255, 0) if d.text else (0, 0, 255), 1)
+            # green = read directly, cyan = read after sharpening/deblurring, red = not readable
+            color = (0, 0, 255) if not d.text else ((0, 255, 0) if d.via == "direct" else (255, 255, 0))
+            cv2.rectangle(img, (x0, y0), (x1, y1), color, 1)
             if d.text:
-                cv2.putText(img, d.text[:24], (x0, y1 + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
+                cv2.putText(img, d.text[:24], (x0, y1 + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
     cv2.rectangle(img, (0, 0), (img.shape[1], 34), (0, 0, 0), -1)
     cv2.putText(img, status, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.65, status_color, 2)
     return img

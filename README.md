@@ -26,6 +26,8 @@ Wireless button ─────────────────────�
 | **Finds labels** | Decodes 1D barcodes (Code128, Code39, EAN, ITF, …) with zxing-cpp; groups barcodes that sit together into one label; also finds barcodes too blurred to decode, so a blurred label still triggers |
 | **Captures once per label** | Follows each label across frames and fires when it crosses a trigger line you place; never twice for one label, including two cartons with the same part number in a row |
 | **Presses the button** | Windows UI Automation click on the on-screen button (preferred), the same key the wireless button sends, a mouse click, or a command |
+| **Reads blurred barcodes** | Barcodes too blurred to read get a second attempt: sharpening, then motion deblurring along the belt. The blur length that works is remembered, and the measured blur is shown (`blur ~5px`) to guide exposure tuning |
+| **Keeps the best image** | Scores every frame of each label (fully in view, barcodes read, sharpness, centred) and saves the best one, plus a deblurred copy if needed. Optionally delivers it to the folder the OCR application watches, instead of or in addition to pressing the button |
 | **Logs everything** | One JSON line per event (barcode values, parsed fields such as part, qty, lot and serial, delay, errors) plus a snapshot of each label; optional central server |
 | **Safe to trial** | `shadow` mode logs what it *would* capture while operators keep working as today |
 
@@ -89,5 +91,9 @@ pytest -q
 ```
 
 Covers tracking (one capture per label, same part number back to back, direction,
-re-acquired labels, dedupe, manual presses), real decoding on synthetic conveyor video
-with and without motion blur, config validation, logging and the central-server spool.
+re-acquired labels, split labels, dedupe, manual presses), real decoding on synthetic
+conveyor video with and without motion blur, deblurring, best-image selection and
+delivery, config validation, logging and the central-server spool.
+
+`tools/stress_test.py` runs the full pipeline over a grid of blur, belt speed, carton
+spacing and noise, and reports any wrong capture count or wrong barcode value.

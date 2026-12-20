@@ -14,10 +14,15 @@ calibration_file: calibration.yaml
 # Where the picture comes from
 # ---------------------------------------------------------------------------
 source:
-  # screen: read the conveyor software's live preview off the screen (no camera conflict)
-  # camera: open a webcam directly (a second webcam, or if the first can be shared)
+  # camera: open the webcam directly. Works when no other program is using it
+  #         (close the Windows Camera app, Teams, ...). Find the index with
+  #         `conveyor-capture list-cameras`.
+  # screen: read the conveyor software's live preview off the screen. Use this when
+  #         the conveyor software holds the webcam. Set window_title_re and region
+  #         below first - otherwise the whole screen is captured, and keep the
+  #         preview window of this program away from that area.
   # video:  a recorded file, for tuning (see `conveyor-capture replay`)
-  type: screen
+  type: camera
 
   screen:
     # Regex for the conveyor software's window title (find it with `conveyor-capture list-windows`).
@@ -67,8 +72,46 @@ detection:
   detect_undecoded: true         # still trigger on barcodes too blurred to decode
   group_gap_factor: 1.5          # barcodes closer than this x barcode height = one label
   min_frames: 2                  # frames a label must be seen before it can trigger
-  max_jump: 0.35                 # max move between frames, fraction of zone diagonal
+  max_jump: 0.2                  # max move between frames, fraction of zone diagonal
   track_timeout: 0.7             # seconds unseen before a label is considered gone
+
+# ---------------------------------------------------------------------------
+# Blurred barcodes: second attempt when a barcode is found but cannot be read
+# ---------------------------------------------------------------------------
+deblur:
+  # Sharpening first, then motion deblurring along the belt direction. The blur
+  # length that works is remembered (belt speed is constant), so later labels are
+  # fast. The preview and log show the measured blur ("blur ~5px") - use it to
+  # tune exposure: the real fix for blur is a shorter exposure and more light.
+  # Needs detection.detect_undecoded: true.
+  enabled: true
+  min_length: 2
+  max_length: 24                 # longest smear to try, in pixels
+  noise_levels: [0.003, 0.01, 0.03]
+  time_budget_ms: 20             # per frame; the search continues on the next frames
+  max_regions: 6
+
+# ---------------------------------------------------------------------------
+# Best image of every label
+# ---------------------------------------------------------------------------
+best_image:
+  # Every frame of a label is scored (fully in view > barcodes decoded > sharp >
+  # centred); the best is saved when the label leaves the view.
+  enabled: true
+  save: true                     # into <logging.dir>/best/<date>/ (compare with the conveyor photo)
+  crop: label                    # label | zone | full
+  crop_margin: 0.4
+  deblurred_copy: true           # also save a deblurred copy if some barcodes were unreadable
+  format: jpg                    # jpg | png
+  quality: 95
+  target_pos: 0.5
+  # Folder the OCR application watches. When set, the best image of every captured
+  # label is ALSO written there - only in auto mode, never in shadow mode or paused.
+  # Files appear in one step (written in output_dir/.staging, then moved).
+  # To REPLACE the button press with this: trigger.method: log_only, mode: auto.
+  output_dir: null               # e.g. "C:/OCR/Input"
+  deliver: original              # original | deblurred | auto (deblurred only if it reads more barcodes)
+  sidecar_json: false            # write <image>.json with the barcode values next to each image
 
 # ---------------------------------------------------------------------------
 # Duplicate protection

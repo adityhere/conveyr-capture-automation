@@ -64,7 +64,9 @@ class CameraSource(FrameSource):
         if not cap.isOpened():
             cap.release()
             raise RuntimeError(
-                f"Cannot open camera {self.cfg.index}. Is another program (the conveyor software?) using it?"
+                f"Cannot open camera {self.cfg.index}. Close other programs using the webcam "
+                "(Camera app, Teams, the conveyor software), check the number with "
+                "'conveyor-capture list-cameras', or set source.type: screen in config.yaml."
             )
         if self.cfg.fourcc:
             cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self.cfg.fourcc[:4]))
@@ -151,10 +153,19 @@ class ScreenSource(FrameSource):
         self._win_rect: Optional[tuple] = None
         self._win_checked = 0.0
 
+    @property
+    def unconfigured(self) -> bool:
+        """No window or area set: the whole screen is captured (rarely what is wanted)."""
+        return not self.cfg.window_title_re and not self.cfg.region
+
     def start(self) -> None:
         import mss
 
         self._sct = mss.mss()
+        if self.unconfigured:
+            log.warning("source.type is screen but neither source.screen.window_title_re nor "
+                        "source.screen.region is set: capturing the WHOLE screen. Set them to the "
+                        "conveyor software's preview, or use source.type: camera.")
 
     def _region(self) -> dict:
         if self.cfg.window_title_re:

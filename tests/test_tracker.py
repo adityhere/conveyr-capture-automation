@@ -151,3 +151,72 @@ def test_grouping_separates_distant_labels():
     groups = group_detections(dets, 1.5)
     assert sorted(sorted(g.values) for g in groups) == [["A", "B"], ["C"]]
     assert isinstance(groups[0], LabelGroup)
+
+
+# --- regressions found with blurred synthetic video ------------------------------------------
+
+def _det(text, x, row, w=200):
+    y = 250 + row * 50
+    return Detection(text, "Code128" if text else "undecoded", (x, y, x + w, y + 40), via="direct" if text else "")
+
+
+def test_label_split_by_missed_middle_barcodes_is_one_label():
+    tr = make()
+    frames = []
+    for i, x in enumerate(range(0, 900, 25)):
+        if i % 2:  # middle barcodes missed: top and bottom are 3 rows apart -> two groups
+            dets = [_det("PABC", x, 0), _det("S1", x, 3)]
+        else:
+            dets = [_det("PABC", x, 0), _det("Q10", x, 1), _det("1TLOT", x, 2), _det("S1", x, 3)]
+        groups = group_detections(dets, 1.5)
+        frames.append(groups)
+    ev = run(tr, frames)
+    assert len(kinds(ev, TRIGGER)) == 1
+    assert len([e for e in ev if e.kind == CLOSED]) == 1
+
+
+def test_shared_part_number_never_bridges_two_cartons():
+    """Carton A has passed the line; a fragment of carton B carrying the same part number must
+    not be matched to a fragment of carton A far ahead (that caused a double capture)."""
+    tr = make()
+    t = 0.0
+    events = []
+    for x in range(0, 700, 25):  # carton A crosses and triggers
+        events += tr.update(group_detections([_det("PABC", x, 0), _det("S1", x, 1)], 1.5), t)
+        t += 1 / 30
+    # carton B enters; only its part-number barcode is read
+    events += tr.update(group_detections([_det("PABC", 100, 0), _det("S1", 700, 1)], 1.5), t)
+    t += 1 / 30
+    # next frame: carton A's label splits into two fragments (middle barcodes missed), 600 px
+    # ahead of B's fragment; one of A's fragments carries the shared part number
+    events += tr.update(group_detections([_det("PABC", 725, 0), _det("S1", 725, 3),
+                                          _det(None, 125, 1)], 1.5), t)
+    assert len(kinds(events, TRIGGER)) == 1
+
+
+def test_stalled_track_does_not_jump_back_onto_next_carton():
+    tr = make()
+    t = 0.0
+    events = []
+    for x in range(0, 300, 25):  # a duplicate track that stalls at x=275 with carton 2 values
+        events += tr.update(group_detections([_det("S2", x, 0)], 1.5), t)
+        t += 1 / 30
+    t += 0.3  # within track_timeout
+    events += tr.update(group_detections([_det("S3", 0, 0)], 1.5), t)  # next carton enters
+    stalled = next(tr_ for tr_ in tr.tracks if "S2" in tr_.values)
+    assert "S3" not in stalled.values
+
+
+def test_overlapping_duplicate_tracks_merge_and_keep_captured_id():
+    tr = make()
+    a = Detection("PABC", "Code128", (480, 250, 680, 290))
+    tr.update(group_detections([a], 1.5), 0.0)
+    tr.update(group_detections([Detection("PABC", "Code128", (505, 250, 705, 290))], 1.5), 0.033)
+    assert len(tr.tracks) == 1 and tr.tracks[0].state == "triggered"
+    captured = tr.tracks[0].id
+    # a second track appears on the same label (overlapping box), then they overlap again
+    tr.tracks.append(type(tr.tracks[0])(99, (530, 300, 730, 340), (630, 320), 0.6, 0.6, 0.06, 0.06,
+                                         values={"S1"}))
+    tr.update(group_detections([Detection("PABC", "Code128", (530, 250, 730, 340))], 1.5), 0.066)
+    assert [t_.id for t_ in tr.tracks] == [captured]
+    assert tr.tracks[0].values == {"PABC", "S1"}

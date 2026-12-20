@@ -9,11 +9,13 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from typing import Optional
 
 import cv2
 
 from conveyor_capture import __version__
+from conveyor_capture.bestframe import BestImageWriter
 from conveyor_capture.config import Config
 from conveyor_capture.eventlog import EventLogger
 from conveyor_capture.keyspec import matches, parse_key_spec
@@ -49,7 +51,16 @@ class App:
         self._tray = None
         self.fps = 0.0
         self.last_values: list = []
-        self.counts = {"triggered": 0, "fired": 0, "failed": 0, "suppressed": 0, "late": 0, "manual": 0}
+        self.counts = {"triggered": 0, "fired": 0, "failed": 0, "suppressed": 0, "late": 0, "manual": 0,
+                       "best_images": 0, "delivered": 0}
+        # Health check: were barcodes readable on the last captured labels?
+        self._readable: deque = deque(maxlen=10)
+        self.unreadable_warning = False
+        self.best_writer: Optional[BestImageWriter] = None
+        if cfg.best_image.enabled:
+            out = cfg.resolve_path(cfg.best_image.output_dir) if cfg.best_image.output_dir else None
+            self.best_writer = BestImageWriter(cfg.best_image, self.logger.dir, cfg.line_id,
+                                               self.pipeline.deblurrer, out, self._on_best_image)
         if self.mode == "auto":
             self._ensure_worker()
 
@@ -66,6 +77,33 @@ class App:
         else:
             self.counts["failed"] += 1
         self.logger.write(record)
+
+    def _check_readability(self, readable: bool) -> None:
+        """Warn when most recent labels had no readable barcode: the picture is too blurred or
+        too small, so captures become unreliable (missed or doubled) until the camera is fixed."""
+        self._readable.append(readable)
+        bad = len(self._readable) >= 5 and sum(self._readable) <= len(self._readable) // 2
+        if bad and not self.unreadable_warning:
+            log.warning("Most recent labels had no readable barcode: check focus, exposure and light")
+            self.logger.write({"kind": "warning", "reason": "labels unreadable",
+                               "readable_last": sum(self._readable), "of": len(self._readable)})
+        self.unreadable_warning = bad
+
+    def _on_best_image(self, record: dict) -> None:
+        self.counts["best_images"] += 1
+        if record.get("delivered"):
+            self.counts["delivered"] += 1
+        self.logger.write(record)
+
+    def _handle_best(self, ev: Event) -> None:
+        """A label left the view: save/deliver its best frame if it was captured."""
+        if self.pipeline.best is None:
+            return
+        cand = self.pipeline.best.pop(ev.track_id)
+        if cand is None or self.best_writer is None or ev.reason not in ("triggered", "manual"):
+            return
+        deliver = self.mode == "auto" and not self.paused
+        self.best_writer.submit(cand, deliver, ev.values)
 
     def set_mode(self, mode: str) -> None:
         if mode == "auto":
@@ -158,13 +196,23 @@ class App:
             self.counts["manual"] += 1
             rec["snapshot"] = self.logger.save_snapshot(frame, ev.box, "manual")
         self.logger.write(rec)
-        if ev.kind != CLOSED:
+        if ev.kind == CLOSED:
+            if ev.reason in ("triggered", "manual"):
+                self._check_readability(bool(ev.values))
+            self._handle_best(ev)
+        else:
             log.info("Label #%s %s (%s)", ev.track_id, ev.kind, ev.reason)
 
     # --- UI ---------------------------------------------------------------------
     def status_text(self) -> str:
         mode = "PAUSED" if self.paused else self.mode.upper()
-        return (f"{mode} | {self.fps:4.1f} fps | captures {self.counts['triggered']}"
+        deb = self.pipeline.deblurrer
+        blur = f" | blur ~{deb.estimated_length}px" if deb is not None and deb.estimated_length else ""
+        warn = ("WHOLE SCREEN - set source.screen.window_title_re or use source.type: camera | "
+                if getattr(self.source, "unconfigured", False) else "")
+        if self.unreadable_warning:
+            warn += "LABELS UNREADABLE - check focus/exposure/light | "
+        return (f"{warn}{mode} | {self.fps:4.1f} fps | captures {self.counts['triggered']}{blur}"
                 f" | last {', '.join(self.last_values)[:60]}")
 
     def _show_preview(self, frame, result: Optional[FrameResult]) -> None:
@@ -271,6 +319,8 @@ class App:
             self.source.stop()
             if self.worker:
                 self.worker.close()
+            if self.best_writer:
+                self.best_writer.close()
             if self._listener:
                 self._listener.stop()
             if self._tray:
@@ -278,6 +328,10 @@ class App:
             if self.cfg.ui.preview:
                 cv2.destroyAllWindows()
             summary = {"kind": "stop", "frames": frames, **self.counts}
+            deb = self.pipeline.deblurrer
+            if deb is not None:
+                summary["deblur_rescued"] = deb.rescued
+                summary["blur_px"] = deb.estimated_length
             self.logger.write(summary)
             self.logger.close()
             log.info("Stopped: %s", summary)

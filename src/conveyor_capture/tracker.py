@@ -19,6 +19,22 @@ LATE = "late"                # first seen well past the line: treated as already
 MANUAL = "manual"            # operator pressed the wireless button
 CLOSED = "closed"            # label left the view; final list of everything decoded
 
+# How far (fraction of the zone length) a label may appear to move backwards between frames.
+BACKWARD_TOLERANCE = 0.06
+# Two tracks whose boxes overlap more than this (intersection / smaller box) are one label.
+MERGE_OVERLAP = 0.5
+# ...provided the one not seen this frame was seen within this many seconds. A track that went
+# stale longer ago may belong to the previous carton and must never be merged into a new one.
+MERGE_RECENT_S = 0.2
+# Groups on the same stretch of belt, at most this many barcode heights apart across the belt,
+# are one label (covers up to two missed barcodes between them).
+JOIN_GAP_FACTOR = 3.5
+# A label overlapping a captured label's stretch of belt by this much (of the shorter span)
+# is the same carton and is not captured again.
+SAME_STRETCH_OVERLAP = 0.3
+# A track not seen this frame whose predicted position is past this point has left the view.
+EXIT_POS = 1.15
+
 
 @dataclass
 class Track:
@@ -35,6 +51,11 @@ class Track:
     max_undecoded: int = 0
     state: str = "tracking"  # tracking | triggered | suppressed | late | manual
     trigger_time: Optional[float] = None
+    # Speed along the belt in zone lengths per second (smoothed), None until measured.
+    vel: Optional[float] = None
+
+    def predicted_pos(self, t: float) -> float:
+        return self.pos + (self.vel or 0.0) * max(0.0, t - self.last_seen)
 
 
 @dataclass
@@ -71,6 +92,12 @@ class Tracker:
         self._ids = itertools.count(1)
         self._last_fire: Optional[float] = None
         self._recent_unique: list[tuple] = []  # (time, set of unique values)
+        # Group index -> track id for the last update (used to score frames per label).
+        self.assignments: dict = {}
+        # (dropped id, kept id) pairs merged in the last update.
+        self.merged: list = []
+        # Groups after joining split labels; assignments index into this list.
+        self.last_groups: list = []
 
     def set_zone_rect(self, zone_rect: tuple) -> None:
         self.zone_rect = tuple(zone_rect)
@@ -109,12 +136,67 @@ class Tracker:
         return ((x, ly), (x + w, ly))
 
     # --- main step ----------------------------------------------------------
+    def join_split_groups(self, groups: Sequence[LabelGroup]) -> list[LabelGroup]:
+        """Join groups that are one label split in two (e.g. its middle barcodes were missed).
+
+        Two groups belong to one label when they cover the same stretch of belt (their spans
+        along the belt overlap by half or more) and lie close together across the belt.
+        Different cartons are separated along the belt, so they are never joined.
+        """
+        n = len(groups)
+        if n < 2:
+            return list(groups)
+        horizontal = self.zone.direction in ("left_to_right", "right_to_left")
+
+        def spans(g):
+            x0, y0, x1, y1 = g.box
+            return ((x0, x1), (y0, y1)) if horizontal else ((y0, y1), (x0, x1))
+
+        def unit(g):
+            return min(d.short_side for d in g.detections)
+
+        parent = list(range(n))
+
+        def find(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        for i in range(n):
+            (a0, a1), (c0, c1) = spans(groups[i])
+            for j in range(i + 1, n):
+                (b0, b1), (d0, d1) = spans(groups[j])
+                along = min(a1, b1) - max(a0, b0)
+                if along < 0.5 * min(a1 - a0, b1 - b0):
+                    continue
+                across_gap = max(0.0, max(c0, d0) - min(c1, d1))
+                if across_gap <= JOIN_GAP_FACTOR * min(unit(groups[i]), unit(groups[j])):
+                    parent[find(i)] = find(j)
+        merged: dict = {}
+        for i in range(n):
+            merged.setdefault(find(i), []).append(groups[i])
+        out = []
+        for members in merged.values():
+            if len(members) == 1:
+                out.append(members[0])
+                continue
+            dets = tuple(d for g in members for d in g.detections)
+            box = (min(g.box[0] for g in members), min(g.box[1] for g in members),
+                   max(g.box[2] for g in members), max(g.box[3] for g in members))
+            out.append(LabelGroup(dets, box))
+        out.sort(key=lambda g: (g.box[0], g.box[1]))
+        return out
+
     def update(self, groups: Sequence[LabelGroup], t: float) -> list[Event]:
         events: list[Event] = []
+        groups = self.join_split_groups(groups)
+        self.last_groups = groups
         prev_boxes = [tr.box for tr in self.tracks]
-        matched = self._associate(groups)
+        matched = self._associate(groups, t)
         matched_tracks = set(matched.values())
         used_tracks = set()
+        self.assignments = {}
         for gi, group in enumerate(groups):
             ti = matched.get(gi)
             if ti is None:
@@ -124,17 +206,24 @@ class Tracker:
                              if overlap_ratio(group.box, prev_boxes[i]) > 0.3), None)
                 if host is not None:
                     self.tracks[host].values |= group.values
+                    self.assignments[gi] = self.tracks[host].id
                     continue
                 pos = self.axis_pos(group.center)
                 track = Track(next(self._ids), group.box, group.center, pos, pos, t, t)
                 self.tracks.append(track)
             else:
                 track = self.tracks[ti]
+                new_pos = self.axis_pos(group.center)
+                dt = t - track.last_seen
+                if dt > 1e-6:
+                    inst = max(0.0, (new_pos - track.pos) / dt)
+                    track.vel = inst if track.vel is None else 0.5 * track.vel + 0.5 * inst
                 track.box, track.center = group.box, group.center
-                track.pos = self.axis_pos(group.center)
+                track.pos = new_pos
                 track.last_seen = t
                 track.frames += 1
             used_tracks.add(track.id)
+            self.assignments[gi] = track.id
             track.values |= group.values
             track.max_barcodes = max(track.max_barcodes, len(group.detections))
             track.max_undecoded = max(track.max_undecoded, group.n_undecoded)
@@ -142,9 +231,14 @@ class Tracker:
             if ev:
                 events.append(ev)
 
+        self._merge_duplicates(used_tracks, t)
+
         alive = []
         for track in self.tracks:
-            if track.id not in used_tracks and t - track.last_seen > self.det.track_timeout:
+            gone = track.id not in used_tracks and (
+                t - track.last_seen > self.det.track_timeout
+                or (track.vel and track.predicted_pos(t) > EXIT_POS))  # has left the view
+            if gone:
                 if track.state in ("triggered", "manual", "suppressed", "late"):
                     # Values decoded after the capture still identify this carton.
                     self._remember_unique(track, t)
@@ -155,6 +249,61 @@ class Tracker:
         cutoff = t - self.dedupe.window_s
         self._recent_unique = [(ts, vals) for ts, vals in self._recent_unique if ts >= cutoff]
         return events
+
+    def _merge_duplicates(self, updated: set, t: float) -> None:
+        """One label sometimes splits into two tracks (e.g. its middle barcodes were missed in a
+        frame, so its barcodes formed two groups). Merge tracks whose boxes overlap."""
+        self.merged = []
+        changed = True
+        while changed:
+            changed = False
+            for a in self.tracks:
+                for b in self.tracks:
+                    if a is b or (a.id not in updated and b.id not in updated):
+                        continue
+                    if t - min(a.last_seen, b.last_seen) > MERGE_RECENT_S:
+                        continue
+                    if a.state != "tracking" and b.state != "tracking":
+                        continue  # both already acted: two different labels
+                    if overlap_ratio(a.box, b.box) <= MERGE_OVERLAP:
+                        continue
+                    keep, drop = self._merge_order(a, b)
+                    self._absorb(keep, drop)
+                    self.tracks.remove(drop)
+                    self.merged.append((drop.id, keep.id))
+                    for gi, tid in self.assignments.items():
+                        if tid == drop.id:
+                            self.assignments[gi] = keep.id
+                    if drop.id in updated:
+                        updated.add(keep.id)
+                    changed = True
+                    break
+                if changed:
+                    break
+
+    _STATE_RANK = {"triggered": 3, "manual": 3, "suppressed": 2, "late": 1, "tracking": 0}
+
+    @classmethod
+    def _merge_order(cls, a: Track, b: Track) -> tuple:
+        """The captured track survives (so its id stays consistent in the log); otherwise the older."""
+        ra, rb = cls._STATE_RANK.get(a.state, 0), cls._STATE_RANK.get(b.state, 0)
+        if ra != rb:
+            return (a, b) if ra > rb else (b, a)
+        return (a, b) if a.first_seen <= b.first_seen else (b, a)
+
+    @staticmethod
+    def _absorb(keep: Track, drop: Track) -> None:
+        keep.values |= drop.values
+        keep.frames = max(keep.frames, drop.frames)
+        keep.first_pos = min(keep.first_pos, drop.first_pos)
+        keep.first_seen = min(keep.first_seen, drop.first_seen)
+        if drop.last_seen > keep.last_seen:
+            keep.box, keep.center, keep.pos = drop.box, drop.center, drop.pos
+        keep.last_seen = max(keep.last_seen, drop.last_seen)
+        keep.max_barcodes = max(keep.max_barcodes, drop.max_barcodes)
+        keep.max_undecoded = max(keep.max_undecoded, drop.max_undecoded)
+        if keep.vel is None:
+            keep.vel = drop.vel
 
     def manual_press(self, t: float) -> Event:
         """Operator pressed the capture button: credit it to the label closest to the line."""
@@ -176,16 +325,33 @@ class Tracker:
         return events
 
     # --- internals ----------------------------------------------------------
-    def _associate(self, groups: Sequence[LabelGroup]) -> dict:
+    def _shift(self, center: tuple, d_pos: float) -> tuple:
+        """Move a point d_pos zone lengths along the belt direction."""
+        _, _, w, h = self.zone_rect
+        cx, cy = center
+        return {"left_to_right": (cx + d_pos * w, cy), "right_to_left": (cx - d_pos * w, cy),
+                "top_to_bottom": (cx, cy + d_pos * h), "bottom_to_top": (cx, cy - d_pos * h)}[self.zone.direction]
+
+    def _associate(self, groups: Sequence[LabelGroup], t: float) -> dict:
         max_dist = self.det.max_jump * self._diag
         pairs = []
         for gi, g in enumerate(groups):
             for ti, tr in enumerate(self.tracks):
-                dist = math.dist(g.center, tr.center)
+                # Labels on a belt only move forward. Rejecting backward jumps stops a stalled
+                # track from latching onto the next carton entering the view.
+                if self.axis_pos(g.center) < tr.pos - BACKWARD_TOLERANCE:
+                    continue
+                # Compare with where the label should be by now, not where it was last seen:
+                # a track that lost its label must not pick up the next carton's label.
+                dist = math.dist(g.center, self._shift(tr.center, tr.predicted_pos(t) - tr.pos))
                 shares_value = bool(g.values & tr.values)
                 overlap = overlap_ratio(g.box, tr.box)
-                if shares_value and dist <= 2 * max_dist:
-                    cost = dist / (max_dist * 10)  # a shared barcode value is strong evidence
+                if dist > max_dist:
+                    continue
+                if shares_value:
+                    # Supporting evidence only: consecutive cartons often share a part number,
+                    # so a shared value never allows a longer jump.
+                    cost = dist / (max_dist * 10)
                 elif overlap > 0.2:
                     cost = 0.5 - 0.4 * overlap   # boxes overlap: same label, centre may jump at edges
                 elif dist <= max_dist:
@@ -217,6 +383,10 @@ class Tracker:
         if self._last_fire is not None and (t - self._last_fire) * 1000 < self.dedupe.min_interval_ms:
             track.state = "suppressed"
             return self._event(SUPPRESSED, track, t, reason="min_interval")
+        twin = self._captured_on_same_stretch(track, t)
+        if twin is not None:
+            track.state = "suppressed"
+            return self._event(SUPPRESSED, track, t, reason=f"same label as #{twin.id} (same stretch of belt)")
         uniq = unique_values(track.values, self.dedupe.unique_prefixes)
         if uniq:
             for _, recent in self._recent_unique:
@@ -228,6 +398,32 @@ class Tracker:
         track.trigger_time = t
         self._register_fire(track, t)
         return self._event(TRIGGER, track, t, reason=reason)
+
+    def _span(self, box: tuple) -> tuple:
+        x0, y0, x1, y1 = box
+        horizontal = self.zone.direction in ("left_to_right", "right_to_left")
+        return (x0, x1) if horizontal else (y0, y1)
+
+    def _captured_on_same_stretch(self, track: Track, t: float) -> Optional[Track]:
+        """A captured label whose predicted position still covers the same stretch of belt as
+        this one: on a single-lane belt that is the same carton, seen as a separate piece
+        (happens with heavy blur, when a label is only detected in fragments)."""
+        a0, a1 = self._span(track.box)
+        _, _, w, h = self.zone_rect
+        length = w if self.zone.direction in ("left_to_right", "right_to_left") else h
+        sign = 1 if self.zone.direction in ("left_to_right", "top_to_bottom") else -1
+        for other in self.tracks:
+            if other is track or other.state not in ("triggered", "manual"):
+                continue
+            if t - other.last_seen > self.det.track_timeout:
+                continue
+            shift = sign * (other.predicted_pos(t) - other.pos) * length
+            b0, b1 = self._span(other.box)
+            b0, b1 = b0 + shift, b1 + shift
+            overlap = min(a1, b1) - max(a0, b0)
+            if overlap >= SAME_STRETCH_OVERLAP * min(a1 - a0, b1 - b0):
+                return other
+        return None
 
     def _register_fire(self, track: Track, t: float) -> None:
         self._last_fire = t

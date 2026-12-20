@@ -10,10 +10,16 @@ Run the installer, then Start menu → **Conveyor Capture → Self test**. It mu
 
 ## 2. Decide how the program sees the conveyor (`source`)
 
+The default is `source.type: camera` (webcam 0). To check:
+
 1. Start the conveyor software as usual.
 2. Run `conveyor-capture list-cameras`.
+   - If the webcam can be opened, keep `source.type: camera` and set `source.camera.index`.
    - If the webcam **cannot** be opened while the conveyor software runs (the usual case), use
      **`source.type: screen`**: the program reads the conveyor software's live preview.
+     Without a window title or region it captures the whole screen (the preview then shows
+     itself inside itself): always set one of them, and keep this program's preview window
+     away from that area, or turn the preview off (`ui.preview: false`) and use the tray.
      - `conveyor-capture list-windows` → copy the window title into
        `source.screen.window_title_re` (a regex; `"Conveyor.*"` matches any title starting with Conveyor).
      - Set `source.screen.region` to the preview area inside that window: `[x, y, width, height]`
@@ -81,6 +87,14 @@ Every day, compare in `logs\events-YYYY-MM-DD.jsonl`:
 - `suppressed` and `late` events: each one should have an innocent explanation
 - snapshots in `logs\snapshots\`: is the label fully in view at the trigger moment?
 
+Compare the program's best image with the conveyor software's photo for the same cartons:
+best images are in `logs\best\<date>\` (with `_deblurred` copies where barcodes were
+unreadable); the `best_image` events give score, barcodes read and sharpness.
+
+The status bar and the `stop` event show the measured motion blur (`blur ~Npx`). If it is
+more than about twice the width of the thinnest bar, shorten the camera exposure and add
+light: deblurring rescues moderate blur, but sharp pictures are the real fix.
+
 Record a few minutes of conveyor video and tune offline with
 `conveyor-capture replay recording.mp4` (preview shows boxes, tracks and the trigger line).
 
@@ -88,14 +102,31 @@ Record a few minutes of conveyor video and tune offline with
 
 | Symptom | Change |
 |---|---|
-| Barcodes found but values empty | Motion blur or too few pixels: shorter exposure / more light, `detection.scale`, second camera |
+| Barcodes found but values empty | Motion blur or too few pixels: shorter exposure / more light, `detection.scale`, second camera. Check `deblur.enabled` and the measured `blur_px`; raise `deblur.max_length` if the blur is longer than 24 px |
+| Frame rate drops | Lower `deblur.time_budget_ms` or `deblur.max_regions`; narrow the zone |
 | One label triggers twice | Raise `detection.track_timeout`; raise `detection.max_jump` if the belt is fast; set `dedupe.unique_prefixes` |
 | Two labels counted as one | Lower `detection.group_gap_factor` |
 | Trigger on things that are not labels | Narrow the zone; set `detection.detect_undecoded: false` if lighting is good; raise `min_frames` |
 | Missed labels | Lower `min_frames` to 1; widen the zone; check `late` events (line placed too far upstream?) |
 | Photo taken too early / late | Move the trigger line, or `trigger.delay_ms` |
 
-## 6. Go live
+## 6. Optional: deliver the best image to OCR instead of pressing the button
+
+Only if the OCR team confirms that the OCR application picks up images from a folder:
+
+1. Test first with a test folder, not the live one: `best_image.output_dir: "C:/OCR/Test"`,
+   `mode: auto`, `trigger.method: log_only`, and have the OCR team run those images.
+2. Decide `best_image.deliver`: `original` (default), or `auto` to send the deblurred copy
+   only when it reads more barcodes. Deblurred images can show faint ripples: check that
+   OCR reads them before using `auto` or `deblurred`.
+3. Point `output_dir` at the live folder. Images appear in one step (written in
+   `output_dir\.staging` and then moved), so the watcher never sees a half-written file.
+   Check that the OCR watcher ignores the `.staging` subfolder.
+
+The best image is written when the label leaves the view, about 1 s after it passes.
+Shadow mode and pause never write to `output_dir`.
+
+## 7. Go live
 
 Set `mode: auto` (or tray menu → Automatic capture). Keep the wireless button as backup.
 Suggested acceptance criteria over about 500 cartons:

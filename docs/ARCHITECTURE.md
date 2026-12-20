@@ -13,13 +13,21 @@ FrameSource ──frame──► BarcodeDetector ──barcodes──► group_d
 | `sources.py` | `ScreenSource` (mss grab of the conveyor software's preview, follows the window), `CameraSource` (threaded, always newest frame, auto-reconnect, MJPG/DirectShow), `VideoSource` (replay) |
 | `detector.py` | Decodes the configured 1D formats inside the zone with zxing-cpp; optionally adds OpenCV detections of barcodes that cannot be decoded (motion blur) |
 | `grouping.py` | Union-find: barcodes closer than `group_gap_factor` × barcode height form one label |
-| `tracker.py` | Associates labels between frames (shared barcode value > box overlap > distance), fires once when a label crosses the trigger line, applies dedupe rules |
+| `deblur.py` | Second attempt on undecoded barcodes: sharpening, then 1D Wiener deconvolution along the belt; remembers the blur length that works |
+| `tracker.py` | Joins labels split into fragments, associates labels between frames (forward motion only, within `max_jump`; shared values and box overlap break ties), merges duplicate tracks, fires once when a label crosses the trigger line, applies dedupe rules |
+| `bestframe.py` | Scores every frame of each label, keeps the best, crops, saves, makes a deblurred copy and delivers to the OCR folder (background thread) |
 | `triggers.py` | `uia`, `key`, `mouse`, `command`, `log_only`; runs on its own thread so a slow UI call never stalls detection; measures latency |
 | `eventlog.py` | Daily JSONL file, snapshots, optional central HTTP POST with an on-disk spool |
 | `app.py` | Main loop, shadow/auto/pause, preview window, tray icon, wireless-button listener |
 | `pipeline.py` | Detector + grouping + tracker without I/O, used by the app, tests and replay |
 
 ## Capture decision
+
+Labels are followed with a motion model: each track learns its speed along the belt, and a
+label is matched only near where its track should be by now, never backwards. Groups covering
+the same stretch of belt are joined into one label (a label whose middle barcodes were missed
+splits into pieces), and overlapping duplicate tracks are merged. This assumes a single-lane
+belt: two labels side by side across the belt would be treated as one.
 
 A label is captured when **all** hold:
 1. it has been seen in at least `min_frames` frames (filters single-frame flashes);
@@ -28,7 +36,8 @@ A label is captured when **all** hold:
    well past the line is treated as one that was lost and re-acquired, so already captured: `late`;
 4. it has not triggered before (each track fires once);
 5. no capture in the last `min_interval_ms`;
-6. if `unique_prefixes` is set, none of its unique values (serial, lot) was captured in the last `window_s`.
+6. no captured label still covers the same stretch of belt (its position predicted from its speed);
+7. if `unique_prefixes` is set, none of its unique values (serial, lot) was captured in the last `window_s`.
 
 Why tracking, not "same barcode value = same carton": consecutive cartons often carry the
 same part number, and a value-only rule would miss the second carton. Values are used as
@@ -37,6 +46,44 @@ evidence for association and, for per-carton unique fields only, as a secondary 
 A label whose barcodes are too blurred to decode still triggers (OpenCV locates it); its
 values are then empty in the trigger event, and whatever is decoded later is in the
 `closed` event.
+
+## Blurred barcodes
+
+Belt speed and exposure are constant, so every frame is smeared by the same length L along
+the belt. For barcodes the OpenCV detector finds but zxing cannot read, the detector cuts a
+patch and tries sharpening, then Wiener deconvolution for candidate lengths, within
+`deblur.time_budget_ms` per frame. The search continues on the next frames while the label
+is in view. Lengths that worked are tried first, so after the first success a blurred barcode
+usually costs 1-3 attempts. Barcodes cut off by the zone edge are skipped.
+
+Measured with `tools/stress_test.py` on synthetic conveyor video (thinnest bar 2 px,
+3 cartons x 4 barcodes, 3 belt speeds, 2 carton spacings, 2 noise seeds, 24 runs per blur level):
+
+| Motion blur | Barcodes read, deblur off → on | Capture count correct |
+|---|---|---|
+| 0–2 px | 12 → 12 of 12 | all runs |
+| 3 px | 3.8 → 12 | all runs |
+| 4 px | 0 → 12 | all runs |
+| 5 px | 0 → 11.4 | all runs |
+| 6 px | 0 → 2 | **no**: labels are barely detected, cartons are missed |
+| 8 px | 0 → 0 | all runs |
+| 12 px | 0 → 1.4 | **no**: labels are detected in pieces, some extra captures |
+
+**Operating range:** keep motion blur below about 2.5x the width of the thinnest bar. Beyond
+that the detector itself loses the labels, and captures become unreliable (missed or doubled)
+whatever the software does. The program shows `LABELS UNREADABLE` in the status bar and logs a
+`warning` event when most recent labels had no readable barcode; the fix is a shorter exposure,
+more light, or a camera closer to the labels. Real images (compression, uneven speed, glare)
+will do somewhat worse than synthetic ones.
+
+## Best image
+
+Every frame of each label is scored: fully inside the zone (1000), barcodes decoded (100
+each), sharpness (up to 50), closeness to `target_pos` (up to 20). The best frame is kept in
+memory and handled when the label leaves the view: cropped, saved under `logs/best/`, a
+deblurred copy made if some barcodes were unreadable in it, and in auto mode delivered to
+`best_image.output_dir` with an atomic move. Only labels that were captured (triggered or
+manual) produce a best image.
 
 ## Event log
 
@@ -51,6 +98,7 @@ values are then empty in the trigger event, and whatever is decoded later is in 
 | `late` | label first seen past the line, not captured |
 | `manual` | wireless button pressed (with `manual.listen`) |
 | `closed` | label left the view: every value decoded during its life, parsed `fields` |
+| `best_image` | best frame of a captured label: `score`, `n_decoded`, `sharpness`, `fully_in_view`, `file`, `deblurred_file`, `blur_px`, `delivered` |
 
 ## Why the button is pressed instead of saving images
 

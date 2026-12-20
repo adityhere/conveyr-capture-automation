@@ -156,11 +156,12 @@ def main(argv: Optional[list] = None) -> int:
 
     try:
         app = App(cfg)
+        app.run()
     except Exception as exc:
-        logging.getLogger(__name__).error("Cannot start: %s", exc)
-        _report_fatal(f"Cannot start: {exc}")
+        # e.g. the camera cannot be opened. The windowed build shows this in a message box.
+        logging.getLogger(__name__).error("Cannot run: %s", exc)
+        _report_fatal(f"Conveyor Capture stopped: {exc}\n\nConfig: {config_path or 'defaults'}")
         return 1
-    app.run()
     return 0
 
 
