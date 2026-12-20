@@ -1,0 +1,112 @@
+# Commissioning a conveyor PC
+
+Work through these steps in order. Steps 1–4 take about an hour; the shadow trial runs a week.
+
+## 1. Install and self-test
+
+Run the installer, then Start menu → **Conveyor Capture → Self test**. It must print
+`SELFTEST PASSED`. Configuration lives in `C:\ProgramData\ConveyorCapture\config.yaml`
+(Start menu → **Edit configuration**).
+
+## 2. Decide how the program sees the conveyor (`source`)
+
+1. Start the conveyor software as usual.
+2. Run `conveyor-capture list-cameras`.
+   - If the webcam **cannot** be opened while the conveyor software runs (the usual case), use
+     **`source.type: screen`**: the program reads the conveyor software's live preview.
+     - `conveyor-capture list-windows` → copy the window title into
+       `source.screen.window_title_re` (a regex; `"Conveyor.*"` matches any title starting with Conveyor).
+     - Set `source.screen.region` to the preview area inside that window: `[x, y, width, height]`
+       measured from the window's top-left corner. Leave it `null` at first to grab the whole window,
+       then narrow it down.
+   - If you add a **second webcam** for detection, use `source.type: camera` with its index.
+     Mount it a little *upstream* of the capture camera: it sees each label earlier, which
+     covers the trigger delay.
+
+**Resolution check:** the thinnest bar of the barcode must be **at least 2 pixels wide**
+in the picture the program sees. On a small screen preview, set `detection.scale: 2.0`; if
+barcodes still do not decode, use a second camera.
+
+## 3. Decide how the button is pressed (`trigger`)
+
+Try these in order and keep the first that works:
+
+**a) UI Automation (`method: uia`)**: clicks the on-screen button, works even when another window is in front.
+```
+conveyor-capture inspect-window "Conveyor.*"
+```
+Find the capture button in the printed tree; copy its title or `auto_id`:
+```yaml
+trigger:
+  method: uia
+  window_title_re: "Conveyor.*"
+  button_title: "Capture"        # or button_auto_id: "btnCapture"
+```
+If nothing useful is printed, try `--backend win32` and set `uia_backend: win32`.
+
+**b) Same key as the wireless button (`method: key`)**: Start menu → **Find wireless button key**
+(or `conveyor-capture probe-key`), press the wireless button, copy the key shown:
+```yaml
+trigger:
+  method: key
+  key: "page_down"               # what probe-key showed
+  window_title_re: "Conveyor.*"  # brought to the front before the key is sent
+```
+If probe-key shows nothing, the button is not a keyboard device: note its make and model.
+
+**c) Mouse click (`method: mouse`)**: last resort, breaks if the window layout changes.
+
+Then run `conveyor-capture test-trigger` and check that the conveyor software took a photo.
+
+## 4. Calibrate the zone and trigger line
+
+Start menu → **Calibrate capture zone** (or `conveyor-capture calibrate`):
+1. Draw a rectangle over the belt where labels pass, press Enter.
+2. Press **L / R / D / U** for the belt direction (yellow arrow).
+3. Click where the red **trigger line** should be. Put it slightly *upstream* of where the
+   label should be centred in the photo, because the button press and the photo take
+   100–300 ms while the carton keeps moving (measured later as `latency_ms` in the log).
+4. Enter saves to `calibration.yaml`.
+
+Optional: if each label has a per-carton unique barcode (serial `S…` or lot `1T…`), set
+`dedupe.unique_prefixes: [S]`. **Never** add the part number prefix `P`.
+
+## 5. Shadow trial (one week)
+
+Keep `mode: shadow`. Operators work exactly as today; the program logs what it *would* have
+captured. Turn on `manual.listen: true` so operator presses are logged too.
+
+Every day, compare in `logs\events-YYYY-MM-DD.jsonl`:
+- `trigger` events (the program's decisions) vs `manual` events (the operator's presses)
+- `suppressed` and `late` events: each one should have an innocent explanation
+- snapshots in `logs\snapshots\`: is the label fully in view at the trigger moment?
+
+Record a few minutes of conveyor video and tune offline with
+`conveyor-capture replay recording.mp4` (preview shows boxes, tracks and the trigger line).
+
+### Tuning
+
+| Symptom | Change |
+|---|---|
+| Barcodes found but values empty | Motion blur or too few pixels: shorter exposure / more light, `detection.scale`, second camera |
+| One label triggers twice | Raise `detection.track_timeout`; raise `detection.max_jump` if the belt is fast; set `dedupe.unique_prefixes` |
+| Two labels counted as one | Lower `detection.group_gap_factor` |
+| Trigger on things that are not labels | Narrow the zone; set `detection.detect_undecoded: false` if lighting is good; raise `min_frames` |
+| Missed labels | Lower `min_frames` to 1; widen the zone; check `late` events (line placed too far upstream?) |
+| Photo taken too early / late | Move the trigger line, or `trigger.delay_ms` |
+
+## 6. Go live
+
+Set `mode: auto` (or tray menu → Automatic capture). Keep the wireless button as backup.
+Suggested acceptance criteria over about 500 cartons:
+- ≥ 99 % of cartons captured automatically
+- < 0.5 % duplicate captures
+- 0 captures with no carton present
+- OCR first-pass accuracy no worse than the manual process
+
+## Several lines
+
+Install the same version on each conveyor PC; give each its own `line_id`. Point
+`logging.central_url` at a central server to collect every line's events in one place
+(events are buffered on disk while the server is unreachable). See
+[ARCHITECTURE.md](ARCHITECTURE.md#scaling-to-several-lines).

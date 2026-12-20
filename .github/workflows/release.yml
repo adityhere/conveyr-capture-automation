@@ -1,0 +1,56 @@
+name: Build Windows installer
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: python -m pip install . pyinstaller pytest
+      - name: Tests
+        run: python -m pytest -q
+      - name: Build programs
+        run: pyinstaller packaging/conveyor_capture.spec --noconfirm --distpath dist --workpath build
+      - name: Smoke test packaged program
+        run: dist\ConveyorCapture\conveyor-capture.exe selftest
+      - name: Version
+        id: v
+        shell: bash
+        run: echo "version=$(python -c 'import conveyor_capture; print(conveyor_capture.__version__)')" >> "$GITHUB_OUTPUT"
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          }
+          & $iscc "/DAppVersion=${{ steps.v.outputs.version }}" packaging\installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+      - name: Zip portable folder
+        shell: pwsh
+        run: Compress-Archive -Path dist\ConveyorCapture\* -DestinationPath dist\ConveyorCapture-portable-${{ steps.v.outputs.version }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conveyor-capture-${{ steps.v.outputs.version }}
+          path: |
+            dist/ConveyorCapture-Setup-*.exe
+            dist/ConveyorCapture-portable-*.zip
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/ConveyorCapture-Setup-*.exe
+            dist/ConveyorCapture-portable-*.zip

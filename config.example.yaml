@@ -1,0 +1,144 @@
+# Conveyor Capture - configuration for ONE conveyor line.
+# Copy to config.yaml and edit. Every key is optional; unset keys use the defaults shown.
+# Zone and trigger line are set with `conveyor-capture calibrate` (saved to calibration.yaml).
+
+line_id: line-1
+
+# shadow = detect and log only (use for the first trial week)
+# auto   = press the conveyor software's capture button
+mode: shadow
+
+calibration_file: calibration.yaml
+
+# ---------------------------------------------------------------------------
+# Where the picture comes from
+# ---------------------------------------------------------------------------
+source:
+  # screen: read the conveyor software's live preview off the screen (no camera conflict)
+  # camera: open a webcam directly (a second webcam, or if the first can be shared)
+  # video:  a recorded file, for tuning (see `conveyor-capture replay`)
+  type: screen
+
+  screen:
+    # Regex for the conveyor software's window title (find it with `conveyor-capture list-windows`).
+    window_title_re: null        # e.g. "Conveyor.*"
+    # [x, y, width, height] of the live preview, relative to that window
+    # (or to the screen when window_title_re is null). null = whole window.
+    region: null                 # e.g. [12, 80, 960, 540]
+    monitor: 1
+    fps: 20
+
+  camera:
+    index: 0                     # see `conveyor-capture list-cameras`
+    backend: dshow               # dshow (recommended on Windows), msmf, any
+    width: 1920
+    height: 1080
+    fps: 30
+    fourcc: MJPG                 # needed by most webcams for 1080p at full speed
+    autofocus: null              # true / false / null = leave as is
+    focus: null
+    auto_exposure: null          # false + a short exposure reduces motion blur
+    exposure: null               # camera specific, e.g. -7 on many DirectShow webcams
+
+  video:
+    path: null
+    realtime: true
+    loop: false
+
+# ---------------------------------------------------------------------------
+# Capture zone (normally written by `calibrate`)
+# ---------------------------------------------------------------------------
+zone:
+  rect: null                     # [x, y, w, h] in frame pixels; null = whole frame
+  direction: left_to_right       # left_to_right | right_to_left | top_to_bottom | bottom_to_top
+  trigger_line: 0.5              # 0 = entry edge, 1 = exit edge. Move upstream to cover trigger delay.
+  late_margin: 0.15
+
+# ---------------------------------------------------------------------------
+# Barcode detection
+# ---------------------------------------------------------------------------
+detection:
+  # Only the 1D formats on your labels (faster, fewer false reads).
+  # Others: EAN13, EAN8, UPCA, ITF, Codabar, Code93, DataBar
+  formats: [Code128, Code39]
+  try_rotate: true
+  try_downscale: true
+  scale: 1.0                     # 1.5-2.0 helps small barcodes in a screen preview
+  detect_undecoded: true         # still trigger on barcodes too blurred to decode
+  group_gap_factor: 1.5          # barcodes closer than this x barcode height = one label
+  min_frames: 2                  # frames a label must be seen before it can trigger
+  max_jump: 0.35                 # max move between frames, fraction of zone diagonal
+  track_timeout: 0.7             # seconds unseen before a label is considered gone
+
+# ---------------------------------------------------------------------------
+# Duplicate protection
+# ---------------------------------------------------------------------------
+dedupe:
+  # Prefixes that are unique per carton, e.g. [S] for serial or [S, "1T"].
+  # NEVER list the part number prefix (P): consecutive cartons share it.
+  unique_prefixes: []
+  window_s: 10.0
+  min_interval_ms: 300
+
+# ---------------------------------------------------------------------------
+# How the capture button is pressed
+# ---------------------------------------------------------------------------
+trigger:
+  # uia      - click the on-screen button via Windows UI Automation (best; no focus needed)
+  # key      - send the key the wireless button sends (find it with `probe-key`)
+  # mouse    - click a fixed position (last resort)
+  # command  - run a program
+  # log_only - do nothing
+  method: key
+  window_title_re: null          # the conveyor software window, e.g. "Conveyor.*"
+  delay_ms: 0                    # wait after the label reaches the line before pressing
+
+  # key method
+  key: enter                     # e.g. enter, space, f5, page_down, ctrl+shift+c, vk:0x22
+  focus_window: true             # bring the conveyor software to the front first
+
+  # uia method (find values with `conveyor-capture inspect-window "Conveyor.*"`)
+  uia_backend: uia
+  button_title: null             # e.g. "Capture"
+  button_auto_id: null
+  button_control_type: Button
+
+  # mouse method (relative to the window when window_title_re is set)
+  click_x: null
+  click_y: null
+
+  # command method
+  command: null                  # e.g. ["C:/tools/capture.exe", "--now"]
+
+# Count presses of the wireless button so a manual capture is not followed by an automatic one.
+manual:
+  listen: false
+  key: null                      # defaults to trigger.key
+
+# Split values like "Q500" into fields in the log (ANSI MH10.8.2 data identifiers).
+parsing:
+  enabled: true
+  identifiers:
+    P: part
+    1P: supplier_part
+    Q: quantity
+    1T: lot
+    S: serial
+    9D: date_code
+    10D: date_code
+    4L: country
+    V: supplier
+    K: po
+
+logging:
+  dir: logs                      # relative to this file
+  snapshots: true                # save a JPEG of each label at the moment of capture
+  snapshot_quality: 80
+  level: INFO
+  central_url: null              # e.g. http://server:8080/events - every event is POSTed as JSON
+  central_timeout_s: 3.0
+
+ui:
+  preview: true                  # window with zone, line and detections (keys: q p a c)
+  preview_width: 960
+  tray: false                    # tray icon with pause / auto / test / open logs / quit

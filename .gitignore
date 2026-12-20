@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.build-venv/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Per-line files created on site
+config.yaml
+calibration.yaml
+logs/
+*.mp4
+*.avi

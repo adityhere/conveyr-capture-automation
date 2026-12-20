@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "conveyor-capture"
+dynamic = ["version"]
+description = "Automatic capture trigger: detects 1D barcode labels on a conveyor and presses the existing capture button."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "opencv-python>=4.8",
+    "numpy>=1.24",
+    "zxing-cpp>=3.0",
+    "PyYAML>=6.0",
+    "mss>=9.0",
+    "pynput>=1.7.6",
+    "pystray>=0.19",
+    "Pillow>=10.0",
+    "pywinauto>=0.6.8; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "pyinstaller>=6.0"]
+
+[project.scripts]
+conveyor-capture = "conveyor_capture.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "conveyor_capture.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
