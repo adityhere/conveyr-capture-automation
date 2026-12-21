@@ -13,6 +13,8 @@ trigger:
   window_title_re: ".*RECOCR.*"
 
 
+"C:\Program Files\ConveyorCapture\conveyor-capture.exe" --config "C:\ProgramData\ConveyorCapture\config.yaml" calibrate
+
 # Conveyor Capture Automation
 
 Automatic capture trigger for conveyor label photos. It watches the live view of the
