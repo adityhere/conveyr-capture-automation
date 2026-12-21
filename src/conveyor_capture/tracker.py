@@ -1,4 +1,10 @@
-"""Follow labels across frames and decide when to capture: once per label, at the trigger line."""
+"""Follow labels across frames and decide when to capture them, once per label.
+
+Two ways to decide (zone.trigger_mode):
+  line      the label crosses the trigger line (labels moving on a belt)
+  readable  every barcode on the label is read for a few frames in a row (labels placed
+            under the camera or held still)
+"""
 
 from __future__ import annotations
 
@@ -7,7 +13,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
-from conveyor_capture.config import DedupeConfig, DetectionConfig, ZoneConfig
+from conveyor_capture.config import DedupeConfig, DetectionConfig, ReadableConfig, ZoneConfig
 from conveyor_capture.detector import overlap_ratio
 from conveyor_capture.grouping import LabelGroup
 from conveyor_capture.parsing import unique_values
@@ -53,6 +59,8 @@ class Track:
     trigger_time: Optional[float] = None
     # Speed along the belt in zone lengths per second (smoothed), None until measured.
     vel: Optional[float] = None
+    # readable mode: frames in a row in which every barcode of the label was read.
+    ready_streak: int = 0
 
     def predicted_pos(self, t: float) -> float:
         return self.pos + (self.vel or 0.0) * max(0.0, t - self.last_seen)
@@ -83,8 +91,11 @@ class Event:
 
 class Tracker:
     def __init__(self, zone: ZoneConfig, detection: DetectionConfig, dedupe: DedupeConfig,
-                 zone_rect: tuple):
+                 zone_rect: tuple, readable: Optional[ReadableConfig] = None):
         self.zone = zone
+        self.readable = readable or ReadableConfig()
+        # readable mode: (time, values, track id) of captured labels, for duplicate checks.
+        self._recent_labels: list = []
         self.det = detection
         self.dedupe = dedupe
         self.set_zone_rect(zone_rect)
@@ -227,7 +238,7 @@ class Tracker:
             track.values |= group.values
             track.max_barcodes = max(track.max_barcodes, len(group.detections))
             track.max_undecoded = max(track.max_undecoded, group.n_undecoded)
-            ev = self._check_trigger(track, t)
+            ev = self._check_trigger(track, t, group)
             if ev:
                 events.append(ev)
 
@@ -242,12 +253,17 @@ class Tracker:
                 if track.state in ("triggered", "manual", "suppressed", "late"):
                     # Values decoded after the capture still identify this carton.
                     self._remember_unique(track, t)
+                if track.state == "triggered":
+                    # readable mode: remember every barcode read while the label was in view.
+                    self._recent_labels = [(ts, frozenset(track.values) | vals, tid) if tid == track.id
+                                           else (ts, vals, tid) for ts, vals, tid in self._recent_labels]
                 events.append(self._event(CLOSED, track, t, reason=track.state))
             else:
                 alive.append(track)
         self.tracks = alive
         cutoff = t - self.dedupe.window_s
         self._recent_unique = [(ts, vals) for ts, vals in self._recent_unique if ts >= cutoff]
+        self._recent_labels = [r for r in self._recent_labels if r[0] >= cutoff]
         return events
 
     def _merge_duplicates(self, updated: set, t: float) -> None:
@@ -369,9 +385,51 @@ class Tracker:
             taken.add(ti)
         return matched
 
-    def _check_trigger(self, track: Track, t: float) -> Optional[Event]:
-        if track.state != "tracking" or track.frames < self.det.min_frames:
+    def _label_readable(self, track: Track, group: Optional[LabelGroup]) -> bool:
+        """readable mode: is every barcode of the label read in this frame?"""
+        if group is None:
+            return False
+        r = self.readable
+        decoded = {d.text for d in group.detections if d.text}
+        if len(decoded) < r.min_barcodes:
+            return False
+        if r.require_all and group.n_undecoded:
+            return False
+        if r.require_inside:
+            zx, zy, zw, zh = self.zone_rect
+            x0, y0, x1, y1 = group.box
+            if x0 < zx + 2 or y0 < zy + 2 or x1 > zx + zw - 2 or y1 > zy + zh - 2:
+                return False
+        return all(any(v.startswith(p) for v in track.values) for p in r.required_prefixes)
+
+    def _check_readable(self, track: Track, t: float, group: Optional[LabelGroup]) -> Optional[Event]:
+        track.ready_streak = track.ready_streak + 1 if self._label_readable(track, group) else 0
+        if track.ready_streak < self.readable.stable_frames:
             return None
+        if self._last_fire is not None and (t - self._last_fire) * 1000 < self.dedupe.min_interval_ms:
+            track.state = "suppressed"
+            return self._event(SUPPRESSED, track, t, reason="min_interval")
+        # Every barcode is read, so the values identify the label: the same label shown again
+        # (e.g. a hand covered it for a moment) is not captured twice within dedupe.window_s.
+        values = frozenset(track.values)
+        for _, seen, tid in self._recent_labels:
+            if values <= seen:
+                track.state = "suppressed"
+                return self._event(SUPPRESSED, track, t, reason=f"same label as #{tid} (same barcodes)")
+        track.state = "triggered"
+        track.trigger_time = t
+        self._register_fire(track, t)
+        self._recent_labels.append((t, values, track.id))
+        return self._event(TRIGGER, track, t, reason=f"all barcodes read for {track.ready_streak} frames")
+
+    def _check_trigger(self, track: Track, t: float, group: Optional[LabelGroup] = None) -> Optional[Event]:
+        if track.state != "tracking" or track.frames < self.det.min_frames:
+            if self.zone.trigger_mode == "readable" and track.state == "tracking":
+                # Count readable frames from the start; min_frames only delays the decision.
+                track.ready_streak = track.ready_streak + 1 if self._label_readable(track, group) else 0
+            return None
+        if self.zone.trigger_mode == "readable":
+            return self._check_readable(track, t, group)
         line = self.zone.trigger_line
         if track.pos < line:
             return None

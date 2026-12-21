@@ -50,6 +50,9 @@ class App:
         self._listener = None
         self._tray = None
         self.fps = 0.0
+        # Smoothed time to analyse one frame. Low ms but low fps = the picture source is the
+        # bottleneck (camera or screen grab), not the analysis.
+        self.proc_ms = 0.0
         self.last_values: list = []
         self.counts = {"triggered": 0, "fired": 0, "failed": 0, "suppressed": 0, "late": 0, "manual": 0,
                        "best_images": 0, "delivered": 0}
@@ -212,13 +215,45 @@ class App:
                 if getattr(self.source, "unconfigured", False) else "")
         if self.unreadable_warning:
             warn += "LABELS UNREADABLE - check focus/exposure/light | "
-        return (f"{warn}{mode} | {self.fps:4.1f} fps | captures {self.counts['triggered']}{blur}"
+        return (f"{warn}{mode} | {self.fps:4.1f} fps, {self.proc_ms:3.0f} ms/frame | "
+                f"captures {self.counts['triggered']}{blur}"
                 f" | last {', '.join(self.last_values)[:60]}")
+
+    def _place_preview(self, frame_shape: tuple) -> int:
+        """Screen mode: put the preview window next to the captured area, never on it (it would
+        capture itself). Returns the preview width to use; shrinks the preview if needed."""
+        region = getattr(self.source, "last_region", None)
+        desk = getattr(self.source, "desktop", None)
+        width = self.cfg.ui.preview_width
+        if not region or not desk:
+            return width
+        rx0, ry0 = region["left"], region["top"]
+        rx1, ry1 = rx0 + region["width"], ry0 + region["height"]
+        dx0, dy0 = desk["left"], desk["top"]
+        dx1, dy1 = dx0 + desk["width"], dy0 + desk["height"]
+        fh, fw = frame_shape[:2]
+        for w in (width, 720, 560, 420, 320):
+            if w > width:
+                continue
+            h = int(fh * w / fw) + 40  # + title bar
+            for x, y in ((rx1 + 12, ry0), (rx0 - w - 12, ry0), (rx0, ry1 + 12), (rx0, ry0 - h - 12),
+                         (dx1 - w - 8, dy1 - h - 48), (dx0 + 8, dy0 + 8)):
+                inside = x >= dx0 and y >= dy0 and x + w <= dx1 and y + h <= dy1
+                clear = x >= rx1 or x + w <= rx0 or y >= ry1 or y + h <= ry0
+                if inside and clear:
+                    cv2.moveWindow(PREVIEW_WINDOW, int(x), int(y))
+                    return w
+        log.warning("No room for the preview window outside the captured screen area; it may capture "
+                    "itself. Use a second monitor or set ui.preview: false.")
+        return width
 
     def _show_preview(self, frame, result: Optional[FrameResult]) -> None:
         color = (0, 0, 255) if self.paused else ((0, 200, 0) if self.mode == "auto" else (0, 220, 255))
         img = draw_overlay(frame, self.pipeline, result, self.status_text(), color)
-        w = self.cfg.ui.preview_width
+        if not getattr(self, "_preview_w", None):
+            cv2.namedWindow(PREVIEW_WINDOW, cv2.WINDOW_AUTOSIZE)
+            self._preview_w = self._place_preview(frame.shape)
+        w = self._preview_w
         if img.shape[1] != w:
             img = cv2.resize(img, (w, int(img.shape[0] * w / img.shape[1])))
         cv2.imshow(PREVIEW_WINDOW, img)
@@ -298,6 +333,7 @@ class App:
                 frame, t = item
                 last_t = t
                 result = self.pipeline.process(frame, t)
+                self.proc_ms = result.process_ms if not self.proc_ms else 0.9 * self.proc_ms + 0.1 * result.process_ms
                 for ev in result.events:
                     self._handle_event(ev, frame)
                 self._drain_manual(frame)
@@ -327,7 +363,7 @@ class App:
                 self._tray.stop()
             if self.cfg.ui.preview:
                 cv2.destroyAllWindows()
-            summary = {"kind": "stop", "frames": frames, **self.counts}
+            summary = {"kind": "stop", "frames": frames, "ms_per_frame": round(self.proc_ms, 1), **self.counts}
             deb = self.pipeline.deblurrer
             if deb is not None:
                 summary["deblur_rescued"] = deb.rescued

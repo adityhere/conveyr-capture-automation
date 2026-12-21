@@ -77,6 +77,50 @@ Start menu → **Calibrate capture zone** (or `conveyor-capture calibrate`):
 Optional: if each label has a per-carton unique barcode (serial `S…` or lot `1T…`), set
 `dedupe.unique_prefixes: [S]`. **Never** add the part number prefix `P`.
 
+## 4b. A web application in the browser (camera shown inside a web page)
+
+When the camera picture is shown inside a web page (for example an OCR web app in Edge with a
+"Scan sticker" dialog), the browser holds the camera. Read the picture off the screen and
+press the page's button:
+
+1. Open the web app and its camera dialog. Maximize the browser and keep its zoom at 100 %.
+   Do not move or resize it after calibrating.
+2. Labels placed under the camera (not moving through it): use `zone.trigger_mode: readable`,
+   so the program presses the button once every barcode on the label is read ("all green").
+   Set `readable.min_barcodes` to the number of barcodes on your labels.
+3. Config:
+   ```yaml
+   source:
+     type: screen
+     screen:
+       window_title_re: ".*Part of the tab title.*"   # the browser window while the tab is active
+   zone:
+     trigger_mode: readable
+   readable:
+     min_barcodes: 4
+   trigger:
+     method: key                  # the key the wireless button sends (probe-key), if the page reacts to it
+     key: "enter"
+     window_title_re: ".*Part of the tab title.*"
+   ```
+   Or press the button itself: `method: uia`, `button_title: "Scan sticker"`. Web pages often
+   have two buttons with the same name (one on the page, one in the dialog):
+   `conveyor-capture find-button ".*Part of the tab title.*" "Scan sticker"` lists them; put the
+   number of the one in the dialog into `trigger.button_index`.
+4. `conveyor-capture calibrate`: draw the rectangle exactly around the camera picture (leave out
+   black bars). From then on only that area is grabbed (`source.screen.crop_to_zone`).
+5. Run in shadow mode and place a label: boxes turn green as barcodes are read, the label shows
+   `ready 1/3, 2/3, 3/3`, then `triggered`. Check with `conveyor-capture test-trigger` that the
+   button press works, then switch to auto.
+
+The preview window places itself next to the captured area so that it does not capture itself;
+on a small screen use a second monitor or `ui.preview: false` and the tray icon.
+
+If barcodes stay red, they are too small or blurred in the browser's picture. Browsers often run
+the camera at only 640x480 unless the page asks for more: open `edge://webrtc-internals` (or
+`chrome://webrtc-internals`) while the camera dialog is open to see the real frame size and rate.
+Bring the camera closer so the label fills more of the picture, and add light.
+
 ## 5. Shadow trial (one week)
 
 Keep `mode: shadow`. Operators work exactly as today; the program logs what it *would* have
@@ -103,7 +147,7 @@ Record a few minutes of conveyor video and tune offline with
 | Symptom | Change |
 |---|---|
 | Barcodes found but values empty | Motion blur or too few pixels: shorter exposure / more light, `detection.scale`, second camera. Check `deblur.enabled` and the measured `blur_px`; raise `deblur.max_length` if the blur is longer than 24 px |
-| Frame rate drops | Lower `deblur.time_budget_ms` or `deblur.max_regions`; narrow the zone |
+| Low frame rate (status bar `fps`) | The status bar shows `fps` and `ms/frame`. If ms/frame x fps is far below 1000, the picture source is slow: in dim light webcams drop to 5-8 fps by themselves (add light); check the camera's frame rate in the camera software or `webrtc-internals`. If ms/frame is high, the analysis is slow: calibrate a tight zone (in screen mode only the zone is then grabbed), keep `detection.try_invert: false`, try `detection.try_downscale: false`, lower `deblur.time_budget_ms` |
 | One label triggers twice | Raise `detection.track_timeout`; raise `detection.max_jump` if the belt is fast; set `dedupe.unique_prefixes` |
 | Two labels counted as one | Lower `detection.group_gap_factor` |
 | Trigger on things that are not labels | Narrow the zone; set `detection.detect_undecoded: false` if lighting is good; raise `min_frames` |

@@ -104,6 +104,7 @@ class BarcodeDetector:
             formats=self.formats,
             try_rotate=self.cfg.try_rotate,
             try_downscale=self.cfg.try_downscale,
+            try_invert=self.cfg.try_invert,
         )
         found: list[Detection] = []
         seen: set = set()

@@ -152,6 +152,10 @@ class ScreenSource(FrameSource):
         self._next = 0.0
         self._win_rect: Optional[tuple] = None
         self._win_checked = 0.0
+        # Screen area of the last grab and the whole desktop, so the app can keep its own
+        # preview window out of the captured area.
+        self.last_region: Optional[dict] = None
+        self.desktop: Optional[dict] = None
 
     @property
     def unconfigured(self) -> bool:
@@ -162,6 +166,7 @@ class ScreenSource(FrameSource):
         import mss
 
         self._sct = mss.mss()
+        self.desktop = dict(self._sct.monitors[0])
         if self.unconfigured:
             log.warning("source.type is screen but neither source.screen.window_title_re nor "
                         "source.screen.region is set: capturing the WHOLE screen. Set them to the "
@@ -193,7 +198,9 @@ class ScreenSource(FrameSource):
             time.sleep(min(self._next - now, timeout))
         self._next = max(self._next + self._interval, time.monotonic())
         try:
-            shot = self._sct.grab(self._region())
+            region = self._region()
+            shot = self._sct.grab(region)
+            self.last_region = dict(region)
         except RuntimeError as exc:
             log.warning("%s", exc)
             time.sleep(min(1.0, timeout))

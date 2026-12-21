@@ -29,6 +29,17 @@ the same stretch of belt are joined into one label (a label whose middle barcode
 splits into pieces), and overlapping duplicate tracks are merged. This assumes a single-lane
 belt: two labels side by side across the belt would be treated as one.
 
+### Readable mode (`zone.trigger_mode: readable`)
+
+For labels placed under the camera or held still, a label is captured when, for
+`readable.stable_frames` frames in a row, at least `readable.min_barcodes` of its barcodes are
+read, none is unreadable, and the label lies fully inside the zone. It is captured once while it
+stays in view. Because every barcode was read, the values identify the label: the same label
+shown again within `dedupe.window_s` (for example after a hand covered it) is not captured again,
+while the next reel with the same part number but another serial or lot is.
+
+### Line mode (`zone.trigger_mode: line`, default)
+
 A label is captured when **all** hold:
 1. it has been seen in at least `min_frames` frames (filters single-frame flashes);
 2. its centre is at or past the trigger line;

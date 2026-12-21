@@ -32,6 +32,7 @@ source:
     region: null                 # e.g. [12, 80, 960, 540]
     monitor: 1
     fps: 20
+    crop_to_zone: true           # after calibrate, grab only the zone (much faster)
 
   camera:
     index: 0                     # see `conveyor-capture list-cameras`
@@ -58,6 +59,18 @@ zone:
   direction: left_to_right       # left_to_right | right_to_left | top_to_bottom | bottom_to_top
   trigger_line: 0.5              # 0 = entry edge, 1 = exit edge. Move upstream to cover trigger delay.
   late_margin: 0.15
+  # line:     capture when a label crosses the trigger line (labels moving on a belt)
+  # readable: capture when ALL barcodes on the label are read ("all green") for a few
+  #           frames in a row - labels placed under the camera or held still.
+  trigger_mode: line
+
+# Only used with zone.trigger_mode: readable
+readable:
+  min_barcodes: 2                # set to the number of barcodes on your labels
+  require_all: true              # no barcode of the label may be unreadable (red)
+  require_inside: true           # the whole label must be inside the zone
+  stable_frames: 3               # frames in a row (label steady)
+  required_prefixes: []          # e.g. [P, Q]: these must have been read
 
 # ---------------------------------------------------------------------------
 # Barcode detection
@@ -68,6 +81,7 @@ detection:
   formats: [Code128, Code39]
   try_rotate: true
   try_downscale: true
+  try_invert: false              # light-on-dark barcodes too (rare; doubles decoding time)
   scale: 1.0                     # 1.5-2.0 helps small barcodes in a screen preview
   detect_undecoded: true         # still trigger on barcodes too blurred to decode
   group_gap_factor: 1.5          # barcodes closer than this x barcode height = one label
@@ -145,6 +159,7 @@ trigger:
   button_title: null             # e.g. "Capture"
   button_auto_id: null
   button_control_type: Button
+  button_index: null             # several buttons with the same name? see `find-button`
 
   # mouse method (relative to the window when window_title_re is set)
   click_x: null

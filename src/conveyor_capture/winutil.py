@@ -66,3 +66,17 @@ def print_controls(title_re: str, backend: str = "uia", depth: Optional[int] = N
 
     spec = Desktop(backend=backend).window(title_re=title_re, visible_only=True, found_index=0)
     spec.print_control_identifiers(depth=depth)
+
+
+def find_buttons(title_re: str, name: Optional[str] = None, backend: str = "uia",
+                 control_type: str = "Button") -> list:
+    """All buttons in the window whose name equals `name` (case-insensitive), in tree order.
+
+    Works for web pages in Edge/Chrome too: the browser exposes page buttons to UI Automation.
+    """
+    win = find_window(title_re, backend=backend)
+    elems = win.descendants(control_type=control_type) if backend == "uia" else win.descendants()
+    if name is None:
+        return elems
+    want = name.strip().lower()
+    return [e for e in elems if (e.window_text() or "").strip().lower() == want]

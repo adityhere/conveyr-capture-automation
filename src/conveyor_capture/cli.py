@@ -57,7 +57,7 @@ def _report_fatal(message: str) -> None:
 
 
 COMMANDS = ("run", "replay", "calibrate", "probe-key", "list-cameras", "list-windows",
-            "inspect-window", "test-trigger", "selftest")
+            "inspect-window", "find-button", "test-trigger", "selftest")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -87,6 +87,10 @@ def build_parser() -> argparse.ArgumentParser:
     iw.add_argument("title_re", help="regex for the window title")
     iw.add_argument("--backend", default="uia", choices=["uia", "win32"])
     iw.add_argument("--depth", type=int, default=None)
+    fb = sub.add_parser("find-button", help="list buttons with a given name in a window (for button_index)")
+    fb.add_argument("title_re", help="regex for the window title, e.g. \".*RECOCR.*\"")
+    fb.add_argument("name", help="button text, e.g. \"Scan sticker\"")
+    fb.add_argument("--backend", default="uia", choices=["uia", "win32"])
     sub.add_parser("test-trigger", help="press the capture button once with the configured method")
     sub.add_parser("selftest", help="check the install with a synthetic conveyor (no camera needed)")
     return p
@@ -97,7 +101,7 @@ def main(argv: Optional[list] = None) -> int:
     command = args.command or "run"
 
     # Commands that need no config.
-    if command in ("probe-key", "list-cameras", "list-windows", "inspect-window", "selftest"):
+    if command in ("probe-key", "list-cameras", "list-windows", "inspect-window", "find-button", "selftest"):
         _setup_logging("WARNING" if command == "selftest" else "INFO", None)
         from conveyor_capture import tools
 
@@ -109,6 +113,8 @@ def main(argv: Optional[list] = None) -> int:
             return tools.list_windows()
         if command == "inspect-window":
             return tools.inspect_window(args.title_re, args.backend, args.depth)
+        if command == "find-button":
+            return tools.find_button(args.title_re, args.name, args.backend)
         return tools.selftest()
 
     overrides: dict = {}
@@ -134,7 +140,8 @@ def main(argv: Optional[list] = None) -> int:
     if sys.stderr is not None:
         logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     try:
-        cfg = load_config(config_path, overrides)
+        # Calibration must see the whole window/screen, not just the previous zone.
+        cfg = load_config(config_path, overrides, screen_crop=(command != "calibrate"))
     except (ConfigError, ValueError) as exc:
         _report_fatal(f"Config error: {exc}")
         return 2

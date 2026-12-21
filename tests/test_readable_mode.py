@@ -1,0 +1,191 @@
+"""readable trigger mode: capture when every barcode on the label is read (labels placed under
+the camera, e.g. a reel on a scan station), screen-crop speed-up, and button selection."""
+
+import pytest
+
+from conveyor_capture.app import App
+from conveyor_capture.config import (ConfigError, DedupeConfig, DetectionConfig, ReadableConfig,
+                                     ZoneConfig, apply_screen_crop, load_config)
+from conveyor_capture.detector import Detection
+from conveyor_capture.grouping import group_detections
+from conveyor_capture.pipeline import Pipeline
+from conveyor_capture.simulate import SyntheticSource, station_frames
+from conveyor_capture.tracker import SUPPRESSED, TRIGGER, Tracker
+from conveyor_capture.triggers import LogOnlyTrigger, select_button
+
+ZONE = (0, 0, 1000, 600)
+LABEL_A = ["PCC0402KRX7R7BB104", "Q10000", "1TLOT5521", "S77120034"]
+LABEL_B = ["PCC0402KRX7R7BB104", "Q10000", "1TLOT5521", "S77120035"]  # same part, next reel
+
+
+def make(**readable):
+    return Tracker(ZoneConfig(trigger_mode="readable"), DetectionConfig(), DedupeConfig(),
+                   ZONE, ReadableConfig(**readable))
+
+
+def label(x, values, unread=0, y=200):
+    dets = [Detection(v, "Code128", (x, y + 50 * i, x + 220, y + 50 * i + 40)) for i, v in enumerate(values)]
+    dets += [Detection(None, "undecoded", (x, y + 50 * (len(values) + j), x + 220,
+                                           y + 50 * (len(values) + j) + 40), via="") for j in range(unread)]
+    return group_detections(dets, 1.5)
+
+
+def feed(tr, frames, t0=0.0, dt=1 / 30):
+    events, t = [], t0
+    for groups in frames:
+        events += tr.update(groups, t)
+        t += dt
+    return events, t
+
+
+def kinds(events, kind):
+    return [e for e in events if e.kind == kind]
+
+
+def test_captures_once_when_all_barcodes_read_and_steady():
+    tr = make(min_barcodes=4, stable_frames=3)
+    placing = [label(400, LABEL_A[:2], unread=2)] * 5          # some barcodes still red
+    steady = [label(400, LABEL_A)] * 60                         # all green, label stays
+    ev, _ = feed(tr, placing + steady)
+    trig = kinds(ev, TRIGGER)
+    assert len(trig) == 1
+    assert trig[0].values == sorted(LABEL_A)
+    assert "all barcodes read" in trig[0].reason
+
+
+def test_one_red_barcode_blocks_capture():
+    tr = make(min_barcodes=3)
+    ev, _ = feed(tr, [label(400, LABEL_A[:3], unread=1)] * 40)
+    assert not kinds(ev, TRIGGER)
+
+
+def test_too_few_barcodes_blocks_capture():
+    tr = make(min_barcodes=4)
+    ev, _ = feed(tr, [label(400, LABEL_A[:3])] * 40)
+    assert not kinds(ev, TRIGGER)
+
+
+def test_label_cut_off_by_zone_edge_is_not_captured():
+    tr = make(min_barcodes=2)
+    ev, _ = feed(tr, [label(850, LABEL_A[:2])] * 40)  # 850 + 220 > zone width 1000
+    assert not kinds(ev, TRIGGER)
+
+
+def test_stable_frames_must_be_consecutive():
+    tr = make(min_barcodes=4, stable_frames=3)
+    flicker = []
+    for _ in range(10):
+        flicker += [label(400, LABEL_A)] * 2 + [label(400, LABEL_A[:3], unread=1)]
+    ev, _ = feed(tr, flicker)
+    assert not kinds(ev, TRIGGER)
+
+
+def test_next_reel_with_same_part_number_is_captured():
+    tr = make(min_barcodes=4)
+    gap = [[] for _ in range(40)]
+    ev, _ = feed(tr, [label(400, LABEL_A)] * 30 + gap + [label(400, LABEL_B)] * 30)
+    assert [t.values[-1] for t in kinds(ev, TRIGGER)] == ["S77120034", "S77120035"]
+
+
+def test_same_label_shown_again_is_not_captured_twice():
+    tr = make(min_barcodes=4)
+    gap = [[] for _ in range(40)]  # longer than track_timeout: the label's track ends
+    ev, _ = feed(tr, [label(400, LABEL_A)] * 30 + gap + [label(420, LABEL_A)] * 30)
+    assert len(kinds(ev, TRIGGER)) == 1
+    sup = kinds(ev, SUPPRESSED)
+    assert len(sup) == 1 and "same label" in sup[0].reason
+
+
+def test_required_prefixes():
+    tr = make(min_barcodes=2, required_prefixes=["S"])
+    ev, _ = feed(tr, [label(400, LABEL_A[:2])] * 30)
+    assert not kinds(ev, TRIGGER)
+    tr = make(min_barcodes=2, required_prefixes=["S"])
+    ev, _ = feed(tr, [label(400, [LABEL_A[0], LABEL_A[3]])] * 30)
+    assert len(kinds(ev, TRIGGER)) == 1
+
+
+def _station_cfg(tmp_path, **over):
+    base = {"calibration_file": None, "zone": {"trigger_mode": "readable"},
+            "readable": {"min_barcodes": 4}, "logging": {"dir": str(tmp_path), "snapshots": False},
+            "ui": {"preview": False}}
+    base.update(over)
+    return load_config(None, base)
+
+
+def test_station_with_real_images_one_capture_per_reel(tmp_path):
+    cfg = _station_cfg(tmp_path)
+    p = Pipeline(cfg)
+    trig = []
+    for frame, t in station_frames([LABEL_A, LABEL_B, LABEL_A]):
+        trig += [e for e in p.process(frame, t).events if e.kind in (TRIGGER, SUPPRESSED)]
+    # reel A, reel B, then reel A again within dedupe.window_s: suppressed as the same label
+    assert [(e.kind, e.values[-1] if e.values else None) for e in trig] == [
+        (TRIGGER, "S77120034"), (TRIGGER, "S77120035"), (SUPPRESSED, "S77120034")]
+    assert all(len(e.values) == 4 for e in trig)
+
+
+def test_station_app_saves_best_image_per_reel(tmp_path):
+    cfg = _station_cfg(tmp_path, mode="auto")
+    trigger = LogOnlyTrigger()
+    summary = App(cfg, source=SyntheticSource(frames=station_frames([LABEL_A, LABEL_B])), trigger=trigger).run()
+    assert trigger.count == 2 and summary["best_images"] == 2
+
+
+def test_screen_crop_to_zone():
+    cfg = load_config(None, {"calibration_file": None, "source": {"type": "screen"},
+                             "zone": {"rect": [100, 50, 640, 480]}})
+    assert cfg.source.screen.region == [100, 50, 640, 480] and cfg.zone.rect is None
+    cfg = load_config(None, {"calibration_file": None, "source": {"type": "screen", "screen": {
+        "region": [10, 20, 1000, 800]}}, "zone": {"rect": [100, 50, 640, 480]}})
+    assert cfg.source.screen.region == [110, 70, 640, 480]
+    # calibration must see the whole capture
+    cfg = load_config(None, {"calibration_file": None, "source": {"type": "screen"},
+                             "zone": {"rect": [100, 50, 640, 480]}}, screen_crop=False)
+    assert cfg.source.screen.region is None and cfg.zone.rect == [100, 50, 640, 480]
+    # camera mode is never cropped this way
+    cfg = load_config(None, {"calibration_file": None, "zone": {"rect": [100, 50, 640, 480]}})
+    assert not apply_screen_crop(cfg) and cfg.zone.rect == [100, 50, 640, 480]
+
+
+def test_invalid_trigger_mode():
+    with pytest.raises(ConfigError):
+        load_config(None, {"calibration_file": None, "zone": {"trigger_mode": "sometimes"}})
+
+
+class FakeButton:
+    def __init__(self, text, auto_id=None):
+        self.text = text
+        self.element_info = type("Info", (), {"automation_id": auto_id})()
+
+    def window_text(self):
+        return self.text
+
+
+def test_select_button():
+    page, dialog, other = FakeButton("Scan sticker"), FakeButton("Scan sticker "), FakeButton("Cancel")
+    assert select_button([page, other], "Scan sticker", None, None) is page
+    with pytest.raises(RuntimeError, match="button_index"):
+        select_button([page, other, dialog], "scan sticker", None, None)
+    assert select_button([page, other, dialog], "Scan sticker", None, 1) is dialog
+    with pytest.raises(RuntimeError, match="not available"):
+        select_button([page], "Scan sticker", None, 1)
+    with pytest.raises(RuntimeError, match="No button"):
+        select_button([other], "Scan sticker", None, None)
+    assert select_button([page, FakeButton("x", "btnScan")], None, "btnScan", None).text == "x"
+
+
+def test_preview_is_placed_outside_the_captured_area(tmp_path, monkeypatch):
+    import conveyor_capture.app as app_mod
+
+    moved = []
+    monkeypatch.setattr(app_mod.cv2, "moveWindow", lambda name, x, y: moved.append((x, y)))
+    cfg = load_config(None, {"calibration_file": None, "logging": {"dir": str(tmp_path)}})
+    app = App(cfg, source=SyntheticSource([]), trigger=LogOnlyTrigger())
+    app.source.last_region = {"left": 0, "top": 100, "width": 1300, "height": 600}
+    app.source.desktop = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+    w = app._place_preview((600, 1300, 3))
+    (x, y), = moved
+    assert x >= 1300 or y >= 700 or y + w * 600 / 1300 <= 100  # clear of the captured area
+    assert x + w <= 1920
+    app.logger.close()

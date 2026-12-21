@@ -82,7 +82,8 @@ class Deblurrer:
 
     def _decode(self, img: np.ndarray) -> list:
         return [r for r in zxingcpp.read_barcodes(img, formats=self.formats, try_rotate=self.try_rotate,
-                                                  try_downscale=False) if r.valid and r.text]
+                                                  try_downscale=False, try_invert=False)
+                if r.valid and r.text]
 
     def _candidates(self) -> list:
         """(params, grid_index) to try: lengths that worked before and their neighbours first

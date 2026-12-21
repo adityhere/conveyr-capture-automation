@@ -71,6 +71,35 @@ class KeyTrigger(Trigger):
                 self.kb.release(m)
 
 
+def select_button(candidates: list, title: Optional[str], auto_id: Optional[str],
+                  index: Optional[int]):
+    """Pick the button to press from UI Automation elements (pure logic, testable).
+
+    Raises with a clear message when there is no match, or several and no index was set.
+    """
+    def name_of(e):
+        return (e.window_text() or "").strip().lower()
+
+    def auto_id_of(e):
+        return getattr(e.element_info, "automation_id", None)
+
+    found = [e for e in candidates
+             if (not title or name_of(e) == title.strip().lower())
+             and (not auto_id or auto_id_of(e) == auto_id)]
+    label = title or auto_id
+    if not found:
+        raise RuntimeError(f"No button {label!r} found (is the window or dialog open?)")
+    if index is not None:
+        if index >= len(found):
+            raise RuntimeError(f"Only {len(found)} button(s) {label!r} now, so trigger.button_index {index} "
+                               "is not available (is the dialog closed?)")
+        return found[index]
+    if len(found) > 1:
+        raise RuntimeError(f"{len(found)} buttons named {label!r}: set trigger.button_index "
+                           "(run `conveyor-capture find-button` to see them)")
+    return found[0]
+
+
 class UiaTrigger(Trigger):
     name = "uia"
 
@@ -85,25 +114,28 @@ class UiaTrigger(Trigger):
         from conveyor_capture.winutil import find_window
 
         win = find_window(self.cfg.window_title_re, backend=self.cfg.uia_backend)
-        criteria = {"control_type": self.cfg.button_control_type} if self.cfg.uia_backend == "uia" else {}
-        if self.cfg.button_auto_id:
-            criteria["auto_id"] = self.cfg.button_auto_id
-        if self.cfg.button_title:
-            criteria["title"] = self.cfg.button_title
-        return win.child_window(**criteria).wrapper_object()
+        if self.cfg.uia_backend == "uia":
+            candidates = win.descendants(control_type=self.cfg.button_control_type)
+        else:
+            candidates = win.descendants()
+        return select_button(candidates, self.cfg.button_title, self.cfg.button_auto_id, self.cfg.button_index)
 
     def fire(self) -> None:
         for attempt in (1, 2):
             try:
                 if self._button is None:
                     self._button = self._find_button()
+                # A web page may hide or rebuild its dialog between captures: never press a
+                # button that is no longer on screen.
+                if not self._button.is_visible() or not self._button.is_enabled():
+                    raise RuntimeError("the button is not visible or not enabled")
                 if hasattr(self._button, "invoke"):
                     self._button.invoke()
                 else:
                     self._button.click()
                 return
             except Exception:
-                # The window may have been restarted; look the button up again once.
+                # The window or page may have changed; look the button up again once.
                 self._button = None
                 if attempt == 2:
                     raise

@@ -38,7 +38,8 @@ class Pipeline:
         if self.tracker is None or shape != self._shape:
             rect = clamp_rect(self.cfg.zone.rect, frame.shape)
             if self.tracker is None:
-                self.tracker = Tracker(self.cfg.zone, self.cfg.detection, self.cfg.dedupe, rect)
+                self.tracker = Tracker(self.cfg.zone, self.cfg.detection, self.cfg.dedupe, rect,
+                                       self.cfg.readable)
             else:
                 self.tracker.set_zone_rect(rect)
             self._shape = shape
@@ -76,15 +77,20 @@ def draw_overlay(frame: np.ndarray, pipeline: Pipeline, result: Optional[FrameRe
     if tr is not None:
         x, y, w, h = tr.zone_rect
         cv2.rectangle(img, (x, y), (x + w, y + h), (255, 160, 0), 2)
-        (ax, ay), (bx, by) = tr.line_segment()
-        cv2.line(img, (int(ax), int(ay)), (int(bx), int(by)), (0, 0, 255), 3)
+        readable_mode = tr.zone.trigger_mode == "readable"
+        if not readable_mode:
+            (ax, ay), (bx, by) = tr.line_segment()
+            cv2.line(img, (int(ax), int(ay)), (int(bx), int(by)), (0, 0, 255), 3)
         for track in tr.tracks:
             x0, y0, x1, y1 = (int(v) for v in track.box)
             color = {"tracking": (0, 220, 255), "triggered": (0, 200, 0), "manual": (0, 200, 0),
                      "suppressed": (128, 128, 128), "late": (128, 128, 128)}.get(track.state, (255, 255, 255))
             cv2.rectangle(img, (x0 - 6, y0 - 6), (x1 + 6, y1 + 6), color, 3)
-            cv2.putText(img, f"#{track.id} {track.state}", (x0, max(15, y0 - 12)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+            label = f"#{track.id} {track.state}"
+            if readable_mode and track.state == "tracking":
+                label = f"#{track.id} ready {min(track.ready_streak, tr.readable.stable_frames)}" \
+                        f"/{tr.readable.stable_frames}"
+            cv2.putText(img, label, (x0, max(15, y0 - 12)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
     if result is not None:
         for d in result.detections:
             x0, y0, x1, y1 = (int(v) for v in d.box)

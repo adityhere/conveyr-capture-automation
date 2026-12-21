@@ -24,7 +24,7 @@ Wireless button ─────────────────────�
 |---|---|
 | **Sees the conveyor** | Reads the conveyor software's live preview off the screen (no camera conflict), or opens a webcam directly |
 | **Finds labels** | Decodes 1D barcodes (Code128, Code39, EAN, ITF, …) with zxing-cpp; groups barcodes that sit together into one label; also finds barcodes too blurred to decode, so a blurred label still triggers |
-| **Captures once per label** | Follows each label across frames and fires when it crosses a trigger line you place; never twice for one label, including two cartons with the same part number in a row |
+| **Captures once per label** | Follows each label across frames and fires when it crosses a trigger line you place (moving belt), or when every barcode on the label is read ("readable" mode, for labels placed under the camera); never twice for one label, including two labels with the same part number in a row |
 | **Presses the button** | Windows UI Automation click on the on-screen button (preferred), the same key the wireless button sends, a mouse click, or a command |
 | **Reads blurred barcodes** | Barcodes too blurred to read get a second attempt: sharpening, then motion deblurring along the belt. The blur length that works is remembered, and the measured blur is shown (`blur ~5px`) to guide exposure tuning |
 | **Keeps the best image** | Scores every frame of each label (fully in view, barcodes read, sharpness, centred) and saves the best one, plus a deblurred copy if needed. Optionally delivers it to the folder the OCR application watches, instead of or in addition to pressing the button |
@@ -57,6 +57,7 @@ conveyor-capture selftest          # synthetic conveyor, no camera needed
 | `conveyor-capture probe-key` | Show which key the wireless button sends |
 | `conveyor-capture list-windows` | Window titles, to find the conveyor software |
 | `conveyor-capture inspect-window "Conveyor.*"` | Controls of that window, to find the capture button |
+| `conveyor-capture find-button "Title.*" "Scan sticker"` | Buttons with that name and their `button_index` (web pages often have two) |
 | `conveyor-capture list-cameras` | Webcams that can be opened |
 | `conveyor-capture test-trigger` | Press the capture button once with the configured method |
 | `conveyor-capture replay video.mp4 [--fast]` | Run detection on a recording to tune settings |

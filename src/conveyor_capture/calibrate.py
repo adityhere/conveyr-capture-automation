@@ -48,12 +48,17 @@ def calibrate(cfg: Config, frame=None) -> Optional[Path]:
     if frame is None:
         frame = grab_frame(cfg)
     view, s = _fit(frame)
-    r = cv2.selectROI("Draw the capture zone around the belt, then press Enter", view, True, False)
+    r = cv2.selectROI("Draw the capture zone around the camera picture, then press Enter", view, True, False)
     cv2.destroyAllWindows()
     rect = None if r[2] == 0 or r[3] == 0 else [int(v / s) for v in r]
     zone = dataclasses.replace(cfg.zone, rect=rect)
     zrect = clamp_rect(rect, frame.shape)
-    tracker = Tracker(zone, cfg.detection, cfg.dedupe, zrect)
+    if zone.trigger_mode == "readable":
+        # No belt direction or trigger line in readable mode: the zone is all that is needed.
+        saved = save_calibration(cfg, zone)
+        log.info("Calibration saved to %s", saved)
+        return saved
+    tracker = Tracker(zone, cfg.detection, cfg.dedupe, zrect, cfg.readable)
 
     def on_mouse(event, mx, my, _flags, _param):
         if event == cv2.EVENT_LBUTTONDOWN:

@@ -88,8 +88,9 @@ def conveyor_frames(cartons: Sequence[Sequence[str]], size: tuple = (1280, 720),
 class SyntheticSource(FrameSource):
     name = "synthetic"
 
-    def __init__(self, cartons: Sequence[Sequence[str]], **kwargs):
-        self._gen = conveyor_frames(cartons, **kwargs)
+    def __init__(self, cartons: Sequence[Sequence[str]] = (), frames=None, **kwargs):
+        """Cartons on a moving belt, or any frame iterator (e.g. station_frames(...))."""
+        self._gen = frames if frames is not None else conveyor_frames(cartons, **kwargs)
 
     def read(self, timeout: float = 1.0):
         try:
@@ -103,3 +104,43 @@ DEMO_CARTONS = [
     ["P74HC595D", "Q2500", "1TLOT2291", "S000184422"],   # same part, next carton
     ["PLM358DR", "Q1000", "1TLOT9917", "S000771010"],
 ]
+
+
+def station_frames(labels: Sequence[Sequence[str]], size: tuple = (1280, 720), move_frames: int = 8,
+                   still_frames: int = 30, gap_frames: int = 10, blur_px: int = 7, fps: float = 30.0,
+                   seed: int = 1) -> Iterator[tuple]:
+    """Labels placed under the camera one at a time: each slides in quickly (motion-blurred),
+    stays still, slides out, then the station is empty for a moment. Yields (bgr_frame, t)."""
+    w, h = size
+    rng = np.random.default_rng(seed)
+    background = rng.normal(70, 6, (h, w)).clip(0, 255).astype(np.uint8)
+    frame_i = 0
+
+    def render(label, x, blur):
+        frame = background.copy()
+        if label is not None:
+            lh, lw = label.shape
+            y = (h - lh) // 2
+            x0, x1 = max(0, x), min(w, x + lw)
+            if x1 > x0:
+                frame[y:y + lh, x0:x1] = label[:, x0 - x:x1 - x]
+        if blur > 1:
+            k = np.zeros((1, blur), np.float32)
+            k[0, :] = 1.0 / blur
+            frame = cv2.filter2D(frame, -1, k)
+        frame = (frame + rng.normal(0, 2, frame.shape)).clip(0, 255).astype(np.uint8)
+        return cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+
+    for values in labels:
+        label = make_label(values)
+        target = (w - label.shape[1]) // 2
+        path = ([int(-label.shape[1] + (target + label.shape[1]) * (k + 1) / move_frames) for k in range(move_frames)]
+                + [target] * still_frames
+                + [int(target + (w - target) * (k + 1) / move_frames) for k in range(move_frames)])
+        for k, x in enumerate(path):
+            moving = k < move_frames or k >= move_frames + still_frames
+            yield render(label, x, blur_px if moving else 0), frame_i / fps
+            frame_i += 1
+        for _ in range(gap_frames):
+            yield render(None, 0, 0), frame_i / fps
+            frame_i += 1

@@ -21,6 +21,7 @@ log = logging.getLogger(__name__)
 DIRECTIONS = ("left_to_right", "right_to_left", "top_to_bottom", "bottom_to_top")
 SOURCE_TYPES = ("camera", "screen", "video")
 TRIGGER_METHODS = ("uia", "key", "mouse", "command", "log_only")
+TRIGGER_MODES = ("line", "readable")
 MODES = ("shadow", "auto")
 
 
@@ -53,6 +54,9 @@ class ScreenConfig:
     region: Optional[list] = None
     monitor: int = 1
     fps: int = 20
+    # After calibration, grab only the zone instead of the whole window/screen.
+    # Much faster; recalibrate if the window is resized.
+    crop_to_zone: bool = True
 
 
 @dataclass
@@ -80,6 +84,26 @@ class ZoneConfig:
     # A label first seen further than this past the line is treated as a
     # re-acquired label (already captured) and is not triggered.
     late_margin: float = 0.15
+    # line:     capture when a label crosses the trigger line (moving belt).
+    # readable: capture when all barcodes on a label are read ("all green") for a
+    #           few frames in a row - for labels placed under the camera or held
+    #           still. Settings in the readable section.
+    trigger_mode: str = "line"
+
+
+@dataclass
+class ReadableConfig:
+    # Capture only when at least this many barcodes on the label are read in the
+    # same frame. Set it to the number of barcodes on your labels.
+    min_barcodes: int = 2
+    # No barcode of the label may be unreadable (red) in that frame.
+    require_all: bool = True
+    # The whole label must be inside the zone (not cut off at an edge).
+    require_inside: bool = True
+    # Frames in a row the label must meet the conditions (steady, not moving).
+    stable_frames: int = 3
+    # Barcode prefixes that must have been read, e.g. ["P", "Q"].
+    required_prefixes: list = field(default_factory=list)
 
 
 @dataclass
@@ -87,6 +111,8 @@ class DetectionConfig:
     formats: list = field(default_factory=lambda: ["Code128", "Code39"])
     try_rotate: bool = True
     try_downscale: bool = True
+    # Also look for light-on-dark barcodes (rare on labels; doubles decoding time).
+    try_invert: bool = False
     # Upscale factor before decoding. Use 1.5-2.0 for a small screen preview.
     scale: float = 1.0
     # Also use OpenCV's detector to find barcodes too blurred to decode.
@@ -159,6 +185,10 @@ class TriggerConfig:
     button_title: Optional[str] = None
     button_auto_id: Optional[str] = None
     button_control_type: str = "Button"
+    # Which match to press when several buttons have the same name (0 = first), e.g. a
+    # web page with a "Scan sticker" button behind a dialog with another one.
+    # Find the number with `conveyor-capture find-button`.
+    button_index: Optional[int] = None
     # mouse method: click position, relative to the window when window_title_re is set.
     click_x: Optional[int] = None
     click_y: Optional[int] = None
@@ -221,6 +251,7 @@ class Config:
     calibration_file: Optional[str] = "calibration.yaml"
     source: SourceConfig = field(default_factory=SourceConfig)
     zone: ZoneConfig = field(default_factory=ZoneConfig)
+    readable: ReadableConfig = field(default_factory=ReadableConfig)
     detection: DetectionConfig = field(default_factory=DetectionConfig)
     deblur: DeblurConfig = field(default_factory=DeblurConfig)
     best_image: BestImageConfig = field(default_factory=BestImageConfig)
@@ -284,6 +315,10 @@ def validate(cfg: Config) -> None:
     check(cfg.zone.direction in DIRECTIONS, f"zone.direction must be one of {DIRECTIONS}")
     check(0.0 <= cfg.zone.trigger_line <= 1.0, "zone.trigger_line must be between 0 and 1")
     check(cfg.zone.late_margin >= 0, "zone.late_margin must be >= 0")
+    check(cfg.zone.trigger_mode in TRIGGER_MODES, f"zone.trigger_mode must be one of {TRIGGER_MODES}")
+    check(cfg.readable.min_barcodes >= 1, "readable.min_barcodes must be >= 1")
+    check(cfg.readable.stable_frames >= 1, "readable.stable_frames must be >= 1")
+    check(cfg.trigger.button_index is None or cfg.trigger.button_index >= 0, "trigger.button_index must be >= 0")
     for name in ("rect",):
         r = getattr(cfg.zone, name)
         check(r is None or (len(r) == 4 and r[2] > 0 and r[3] > 0), "zone.rect must be [x, y, w, h]")
@@ -321,8 +356,28 @@ def validate(cfg: Config) -> None:
         parse_key_spec(cfg.manual.key or t.key)
 
 
-def load_config(path: Optional[str | Path], overrides: Optional[dict] = None) -> Config:
-    """Load a config file (or defaults when path is None), merge calibration and overrides."""
+def apply_screen_crop(cfg: Config) -> bool:
+    """In screen mode, grab only the calibrated zone instead of the whole window or screen.
+
+    The zone was drawn on the full capture, so the grab region becomes the zone (offset by any
+    region already set) and the zone becomes the whole (smaller) frame. Returns True if applied.
+    """
+    sc = cfg.source.screen
+    if cfg.source.type != "screen" or not sc.crop_to_zone or not cfg.zone.rect:
+        return False
+    zx, zy, zw, zh = (int(v) for v in cfg.zone.rect)
+    ox, oy = (int(sc.region[0]), int(sc.region[1])) if sc.region else (0, 0)
+    sc.region = [ox + zx, oy + zy, zw, zh]
+    cfg.zone.rect = None
+    return True
+
+
+def load_config(path: Optional[str | Path], overrides: Optional[dict] = None,
+                screen_crop: bool = True) -> Config:
+    """Load a config file (or defaults when path is None), merge calibration and overrides.
+
+    screen_crop=False keeps the full screen capture (used by calibration, which must see
+    the whole window to draw the zone)."""
     data: dict = {}
     base_dir = Path(".").resolve()
     if path is not None:
@@ -345,6 +400,8 @@ def load_config(path: Optional[str | Path], overrides: Optional[dict] = None) ->
     cfg = _build(Config, data, "")
     cfg.base_dir = base_dir
     validate(cfg)
+    if screen_crop:
+        apply_screen_crop(cfg)
     return cfg
 
 
@@ -358,6 +415,7 @@ def save_calibration(cfg: Config, zone: ZoneConfig) -> Path:
             "late_margin": zone.late_margin,
         }
     }
+    # trigger_mode stays in the main config; the calibration file holds geometry only.
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         "# Written by `conveyor-capture calibrate`. Overrides the zone section of the config.\n"

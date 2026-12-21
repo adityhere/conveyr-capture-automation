@@ -70,6 +70,25 @@ def inspect_window(title_re: str, backend: str = "uia", depth=None) -> int:
     return 0
 
 
+def find_button(title_re: str, name: str, backend: str = "uia") -> int:
+    """List the buttons with this name in the window, with the number to use as button_index."""
+    from conveyor_capture.winutil import find_buttons
+
+    buttons = find_buttons(title_re, name, backend)
+    if not buttons:
+        print(f"No button named {name!r}. Is the dialog open? Try `conveyor-capture inspect-window`.")
+        return 1
+    print(f"{len(buttons)} button(s) named {name!r}:")
+    for i, b in enumerate(buttons):
+        r = b.rectangle()
+        state = ("visible" if b.is_visible() else "hidden") + (", enabled" if b.is_enabled() else ", disabled")
+        print(f"  button_index: {i}   at x={r.left} y={r.top} size {r.width()}x{r.height()}   {state}")
+    if len(buttons) > 1:
+        print("\nSet trigger.button_index to the one inside the dialog (usually the visible one that is"
+              " lower on the screen), then check with `conveyor-capture test-trigger`.")
+    return 0
+
+
 def test_trigger(cfg: Config, countdown: float = 3.0) -> int:
     from conveyor_capture.triggers import build_trigger
 
