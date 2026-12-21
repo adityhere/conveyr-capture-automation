@@ -1,5 +1,5 @@
 "C:\Program Files\ConveyorCapture\conveyor-capture.exe" find-button "Jabil" "Scan sticker"
-
+ detection: {formats: [AllLinear, DataMatrix, QRCode], scale: 2.0},
 {mode: shadow, source: {type: screen, screen: {window_title_re: "Jabil"}}, zone: {trigger_mode: readable}, readable: {min_barcodes: 2}, trigger: {method: uia, button_title: "Scan sticker", button_index: 0, window_title_re: "Jabil"}}
 "C:\Program Files\ConveyorCapture\conveyor-capture.exe" --config "C:\ProgramData\ConveyorCapture\config.yaml" test-trigger
 
