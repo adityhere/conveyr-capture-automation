@@ -33,7 +33,24 @@ belt: two labels side by side across the belt would be treated as one.
 
 For labels placed under the camera or held still, a label is captured when, for
 `readable.stable_frames` frames in a row, at least `readable.min_barcodes` of its barcodes are
-read, none is unreadable, and the label lies fully inside the zone. After a capture nothing is captured for
+read, none is unreadable, and the label lies fully inside the zone. **Observe, then capture at the best moment** (`readable.observe_s`, default 4 s). The photo is
+taken by the application at the moment of the click, so a past frame cannot be handed to it;
+instead the program learns how good the label can look and clicks when the live picture is that
+good. For `observe_s` after the label is first all green it records the best frame: most barcodes
+green, then sharpest (variance of the Laplacian on the label). After that it captures the first
+frame that is all green, has as many green barcodes as the best frame, is at least
+`readable.match_ratio` (95 %) as sharp, and has moved at most `readable.steady_px` since the
+previous frame. If no frame gets that good it keeps waiting and never captures a worse one; the
+preview shows why (`waiting for best: 82% sharp`, `hold still`).
+
+**Live picture and click safety** (screen mode). Captures are decided only while the zone shows
+a live picture: a camera picture changes slightly in every frame, a still image (for example a
+scanned sticker shown on the page) does not. Just before pressing, the click is cancelled if the
+label is no longer in view or the picture is no longer live, and a `uia` button is pressed only if
+it lies on or just under the camera picture, so a same-named button elsewhere on the page (the
+one that opens the camera window) is never pressed.
+
+After a capture nothing is captured for
 `readable.cooldown_s` (default 3 s), giving the operator time to show the next label; a label
 that becomes readable during the cooldown waits and is captured when it ends.
 

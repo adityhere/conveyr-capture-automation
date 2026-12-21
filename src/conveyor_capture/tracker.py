@@ -65,6 +65,17 @@ class Track:
     waiting: bool = False
     # readable mode: barcodes of the label this track captured (or was found to duplicate).
     record: Optional[frozenset] = None
+    # readable mode, observe-then-match: label sharpness and movement in the current frame,
+    # the best frame seen during the observe phase, and a status text for the preview.
+    sharp: float = 0.0
+    motion: float = 0.0
+    observe_start: Optional[float] = None
+    best_green: int = 0
+    best_sharp: float = 0.0
+    phase: str = ""
+
+    def reset_observe(self) -> None:
+        self.observe_start, self.best_green, self.best_sharp, self.phase = None, 0, 0.0, ""
 
     def predicted_pos(self, t: float) -> float:
         return self.pos + (self.vel or 0.0) * max(0.0, t - self.last_seen)
@@ -203,7 +214,10 @@ class Tracker:
         out.sort(key=lambda g: (g.box[0], g.box[1]))
         return out
 
-    def update(self, groups: Sequence[LabelGroup], t: float) -> list[Event]:
+    def update(self, groups: Sequence[LabelGroup], t: float, can_trigger: bool = True,
+               sharpness_fn=None) -> list[Event]:
+        """can_trigger=False: follow labels but decide nothing (e.g. the picture is not live).
+        sharpness_fn(box) -> float: label sharpness in this frame (readable mode)."""
         events: list[Event] = []
         groups = self.join_split_groups(groups)
         self.last_groups = groups
@@ -228,6 +242,7 @@ class Tracker:
                 self.tracks.append(track)
             else:
                 track = self.tracks[ti]
+                track.motion = math.dist(group.center, track.center)
                 new_pos = self.axis_pos(group.center)
                 dt = t - track.last_seen
                 if dt > 1e-6:
@@ -248,6 +263,12 @@ class Tracker:
                 track.values |= group.values
             track.max_barcodes = max(track.max_barcodes, len(group.detections))
             track.max_undecoded = max(track.max_undecoded, group.n_undecoded)
+            if sharpness_fn is not None and self.zone.trigger_mode == "readable":
+                track.sharp = float(sharpness_fn(group.box))
+            if not can_trigger:
+                track.ready_streak = 0
+                track.phase = "no live picture"
+                continue
             ev = self._check_trigger(track, t, group)
             if ev:
                 events.append(ev)
@@ -431,8 +452,15 @@ class Tracker:
             track.state, track.record = "tracking", None
             track.values = set(current)
             track.ready_streak = 0
+            track.reset_observe()
         track.ready_streak = track.ready_streak + 1 if readable else 0
         if track.ready_streak < self.readable.stable_frames:
+            track.waiting = False
+            if track.observe_start is not None:
+                track.phase = "not all green"
+            return None
+        match_note = self._observe_and_match(track, t, len(current))
+        if match_note is None:
             track.waiting = False
             return None
         # Cooldown after the previous capture: wait (the label stays a candidate) instead of
@@ -449,9 +477,38 @@ class Tracker:
                 return self._event(SUPPRESSED, track, t, reason=f"same label as #{tid} (same barcodes)")
         track.state, track.record = "triggered", values
         track.trigger_time = t
+        track.phase = ""
         self._register_fire(track, t)
         self._recent_labels.append((t, values, track.id))
-        return self._event(TRIGGER, track, t, reason=f"all barcodes read for {track.ready_streak} frames")
+        return self._event(TRIGGER, track, t, reason=match_note)
+
+    def _observe_and_match(self, track: Track, t: float, n_green: int) -> Optional[str]:
+        """Observe phase, then wait for a frame as good as the best one. Returns the reason text
+        when this frame should be captured, None otherwise (track.phase says why)."""
+        r = self.readable
+        if r.observe_s <= 0:
+            return f"all barcodes read for {track.ready_streak} frames"
+        if track.observe_start is None:
+            track.observe_start = t
+        elapsed = t - track.observe_start
+        if elapsed < r.observe_s:
+            if (n_green, track.sharp) > (track.best_green, track.best_sharp):
+                track.best_green, track.best_sharp = n_green, track.sharp
+            track.phase = f"observing {elapsed:.1f}/{r.observe_s:g} s"
+            return None
+        pct = 100.0 * track.sharp / track.best_sharp if track.best_sharp > 0 else 100.0
+        if n_green < track.best_green:
+            track.phase = f"waiting for best: {n_green}/{track.best_green} barcodes"
+            return None
+        if pct < 100.0 * r.match_ratio:
+            track.phase = f"waiting for best: {pct:.0f}% sharp (need {100 * r.match_ratio:.0f}%)"
+            return None
+        if track.motion > r.steady_px:
+            track.phase = "hold still"
+            return None
+        track.phase = "matches best"
+        return (f"matches best frame of the {r.observe_s:g} s observe phase: {n_green} barcodes, "
+                f"{pct:.0f}% as sharp, after {elapsed:.1f} s")
 
     def _refresh_recent(self, track: Track) -> None:
         """readable mode: add barcodes read after the capture to the captured label's list, so a

@@ -57,6 +57,10 @@ class ScreenConfig:
     # After calibration, grab only the zone instead of the whole window/screen.
     # Much faster; recalibrate if the window is resized.
     crop_to_zone: bool = True
+    # Only allow captures while the picture is live (a camera picture changes slightly in
+    # every frame; a still image, e.g. a scanned sticker shown on the page, does not).
+    live_check: bool = True
+    live_min_changed: float = 0.05   # fraction of pixels that must change between frames
 
 
 @dataclass
@@ -109,6 +113,14 @@ class ReadableConfig:
     # that becomes readable during the cooldown is not lost: it is captured as soon as
     # the cooldown ends, if it is still readable then.
     cooldown_s: float = 3.0
+    # Observe, then capture at the best moment: for observe_s seconds after the label is
+    # first all green, record its best frame (most barcodes green, then sharpest). After that,
+    # capture the first live frame that is all green, has as many green barcodes as the best
+    # frame, is at least match_ratio as sharp, and is steady. 0 = capture at once.
+    observe_s: float = 4.0
+    match_ratio: float = 0.95
+    # Largest movement of the label between two frames (pixels) that still counts as steady.
+    steady_px: float = 3.0
 
 
 @dataclass
@@ -194,6 +206,9 @@ class TriggerConfig:
     # web page with a "Scan sticker" button behind a dialog with another one.
     # Find the number with `conveyor-capture find-button`.
     button_index: Optional[int] = None
+    # Screen mode: only press a button that sits under (or on) the captured camera picture,
+    # i.e. the one inside the camera window, never a same-named button elsewhere on the page.
+    button_near_picture: bool = True
     # mouse method: click position, relative to the window when window_title_re is set.
     click_x: Optional[int] = None
     click_y: Optional[int] = None
@@ -324,6 +339,10 @@ def validate(cfg: Config) -> None:
     check(cfg.readable.min_barcodes >= 1, "readable.min_barcodes must be >= 1")
     check(cfg.readable.stable_frames >= 1, "readable.stable_frames must be >= 1")
     check(cfg.readable.cooldown_s >= 0, "readable.cooldown_s must be >= 0")
+    check(cfg.readable.observe_s >= 0, "readable.observe_s must be >= 0")
+    check(0 < cfg.readable.match_ratio <= 1, "readable.match_ratio must be between 0 and 1")
+    check(cfg.readable.steady_px > 0, "readable.steady_px must be > 0")
+    check(0 < cfg.source.screen.live_min_changed < 1, "source.screen.live_min_changed must be between 0 and 1")
     check(cfg.trigger.button_index is None or cfg.trigger.button_index >= 0, "trigger.button_index must be >= 0")
     for name in ("rect",):
         r = getattr(cfg.zone, name)

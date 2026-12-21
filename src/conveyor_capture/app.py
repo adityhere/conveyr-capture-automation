@@ -23,7 +23,7 @@ from conveyor_capture.parsing import parse_values
 from conveyor_capture.pipeline import FrameResult, Pipeline, draw_overlay
 from conveyor_capture.sources import FrameSource, SourceFinished, build_source
 from conveyor_capture.tracker import CLOSED, LATE, MANUAL, SUPPRESSED, TRIGGER, Event
-from conveyor_capture.triggers import Trigger, TriggerWorker, build_trigger
+from conveyor_capture.triggers import Trigger, TriggerWorker, UiaTrigger, build_trigger
 
 log = logging.getLogger(__name__)
 
@@ -50,6 +50,7 @@ class App:
         self._listener = None
         self._tray = None
         self.fps = 0.0
+        self._last_frame_t = 0.0
         # Smoothed time to analyse one frame. Low ms but low fps = the picture source is the
         # bottleneck (camera or screen grab), not the analysis.
         self.proc_ms = 0.0
@@ -71,8 +72,24 @@ class App:
     def _ensure_worker(self) -> None:
         if self.worker is None:
             trigger = self._trigger or build_trigger(self.cfg.trigger)
-            self.worker = TriggerWorker(trigger, self.cfg.trigger.delay_ms, self._on_fire_result)
+            if isinstance(trigger, UiaTrigger) and hasattr(self.source, "last_region"):
+                trigger.picture_rect = lambda: self.source.last_region
+            self.worker = TriggerWorker(trigger, self.cfg.trigger.delay_ms, self._on_fire_result,
+                                        guard=self._click_guard)
             log.info("Capture trigger ready: %s", trigger.name)
+
+    def _click_guard(self, context: dict) -> Optional[str]:
+        """Last check before pressing (live sources only): is the label still in view and the
+        picture still live? Prevents a late press landing on a closed camera window."""
+        if self.cfg.source.type not in ("camera", "screen") or context.get("track_id") is None:
+            return None
+        if not self.pipeline.live:
+            return "no live camera picture"
+        tracker = self.pipeline.tracker
+        track = next((tr for tr in list(tracker.tracks) if tr.id == context["track_id"]), None) if tracker else None
+        if track is None or self._last_frame_t - track.last_seen > 0.5:
+            return "label no longer in view"
+        return None
 
     def _on_fire_result(self, record: dict) -> None:
         if record.get("fired"):
@@ -215,6 +232,8 @@ class App:
                 if getattr(self.source, "unconfigured", False) else "")
         if self.unreadable_warning:
             warn += "LABELS UNREADABLE - check focus/exposure/light | "
+        if not self.pipeline.live:
+            warn += "NO LIVE CAMERA PICTURE (camera window closed?) - not capturing | "
         return (f"{warn}{mode} | {self.fps:4.1f} fps, {self.proc_ms:3.0f} ms/frame | "
                 f"captures {self.counts['triggered']}{blur}"
                 f" | last {', '.join(self.last_values)[:60]}")
@@ -332,6 +351,7 @@ class App:
                     continue
                 frame, t = item
                 last_t = t
+                self._last_frame_t = t
                 result = self.pipeline.process(frame, t)
                 self.proc_ms = result.process_ms if not self.proc_ms else 0.9 * self.proc_ms + 0.1 * result.process_ms
                 for ev in result.events:

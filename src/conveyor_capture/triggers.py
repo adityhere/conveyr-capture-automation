@@ -100,6 +100,16 @@ def select_button(candidates: list, title: Optional[str], auto_id: Optional[str]
     return found[0]
 
 
+def button_near_picture(button: tuple, picture: dict) -> bool:
+    """Is the button (left, top, right, bottom) on or just under the camera picture
+    (dict with left, top, width, height)? That is where a camera window puts its button; a
+    same-named button elsewhere on the page (e.g. the one that opens the camera) is not."""
+    cx, cy = (button[0] + button[2]) / 2, (button[1] + button[3]) / 2
+    left, top = picture["left"], picture["top"]
+    right, bottom = left + picture["width"], top + picture["height"]
+    return left <= cx <= right and top <= cy <= bottom + 0.4 * picture["height"]
+
+
 class UiaTrigger(Trigger):
     name = "uia"
 
@@ -109,6 +119,8 @@ class UiaTrigger(Trigger):
         require_windows("The uia trigger")
         self.cfg = cfg
         self._button = None
+        # Set by the app in screen mode: returns the screen area of the camera picture.
+        self.picture_rect: Optional[Callable[[], Optional[dict]]] = None
 
     def _find_button(self):
         from conveyor_capture.winutil import find_window
@@ -129,6 +141,12 @@ class UiaTrigger(Trigger):
                 # button that is no longer on screen.
                 if not self._button.is_visible() or not self._button.is_enabled():
                     raise RuntimeError("the button is not visible or not enabled")
+                picture = self.picture_rect() if self.picture_rect else None
+                if picture and self.cfg.button_near_picture:
+                    r = self._button.rectangle()
+                    if not button_near_picture((r.left, r.top, r.right, r.bottom), picture):
+                        raise RuntimeError("the button is not under the camera picture (camera window "
+                                           "closed?); not pressed")
                 if hasattr(self._button, "invoke"):
                     self._button.invoke()
                 else:
@@ -195,7 +213,10 @@ class TriggerWorker:
     """Fires the trigger on its own thread so slow UI calls never stall detection."""
 
     def __init__(self, trigger: Trigger, delay_ms: int = 0,
-                 on_result: Optional[Callable[[dict], None]] = None):
+                 on_result: Optional[Callable[[dict], None]] = None,
+                 guard: Optional[Callable[[dict], Optional[str]]] = None):
+        """guard(context) is called just before pressing; a returned text cancels the press."""
+        self.guard = guard
         self.trigger = trigger
         self.delay = max(0, delay_ms) / 1000.0
         self.on_result = on_result
@@ -219,6 +240,9 @@ class TriggerWorker:
             result = dict(context)
             started = time.monotonic()
             try:
+                reason = self.guard(context) if self.guard else None
+                if reason:
+                    raise RuntimeError(f"cancelled: {reason}")
                 self.trigger.fire()
                 result["fired"] = True
             except Exception as exc:

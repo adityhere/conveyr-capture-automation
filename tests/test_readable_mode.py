@@ -19,6 +19,8 @@ LABEL_B = ["PCC0402KRX7R7BB104", "Q10000", "1TLOT5521", "S77120035"]  # same par
 
 
 def make(**readable):
+    # Most tests check other rules and capture at once; the observe tests set observe_s.
+    readable.setdefault("observe_s", 0)
     return Tracker(ZoneConfig(trigger_mode="readable"), DetectionConfig(), DedupeConfig(),
                    ZONE, ReadableConfig(**readable))
 
@@ -107,7 +109,7 @@ def test_required_prefixes():
 
 def _station_cfg(tmp_path, **over):
     base = {"calibration_file": None, "zone": {"trigger_mode": "readable"},
-            "readable": {"min_barcodes": 4, "cooldown_s": 0.5},
+            "readable": {"min_barcodes": 4, "cooldown_s": 0.5, "observe_s": 0},
             "logging": {"dir": str(tmp_path), "snapshots": False},
             "ui": {"preview": False}}
     base.update(over)
@@ -243,3 +245,113 @@ def test_zero_cooldown_allows_immediate_next_label():
     ev, _ = feed(tr, [label(400, LABEL_A)] * 5 + [label(400, STICKER_2)] * 15)
     trig = kinds(ev, TRIGGER)
     assert len(trig) == 2 and trig[1].time - trig[0].time < 0.5
+
+
+# --- observe, then capture when the live frame matches the best one --------------------------
+
+def feed_sharp(tr, frames, dt=1 / 15):
+    """frames: (groups, sharpness) pairs; sharpness is what the camera picture shows."""
+    events, t = [], 0.0
+    for groups, sharp in frames:
+        events += [(round(t, 2), e) for e in tr.update(groups, t, sharpness_fn=lambda box, s=sharp: s)]
+        t += dt
+    return events
+
+
+def test_observe_then_capture_when_live_frame_matches_best():
+    """4 s observe phase: sharpness peaks at 100 (t=2 s). After 4 s the live frame is only 80,
+    so no capture; it is captured the moment it is back to >= 95 % of 100."""
+    tr = make(min_barcodes=4, stable_frames=1, observe_s=4.0)
+    frames = ([(label(400, LABEL_A), 60)] * 30 + [(label(400, LABEL_A), 100)] * 3
+              + [(label(400, LABEL_A), 70)] * 30           # observe phase ends at 4.0 s
+              + [(label(400, LABEL_A), 80)] * 15           # not good enough
+              + [(label(400, LABEL_A), 97)] * 10)          # matches the best -> capture
+    ev = feed_sharp(tr, frames)
+    trig = [(t, e) for t, e in ev if e.kind == TRIGGER]
+    assert len(trig) == 1
+    t, e = trig[0]
+    assert t >= 5.2 and "97% as sharp" in e.reason and "4 barcodes" in e.reason
+
+
+def test_observe_never_matches_never_captures():
+    tr = make(min_barcodes=4, stable_frames=1, observe_s=2.0)
+    frames = [(label(400, LABEL_A), 100)] * 5 + [(label(400, LABEL_A), 50)] * 100
+    assert not [e for _, e in feed_sharp(tr, frames) if e.kind == TRIGGER]
+    assert tr.tracks[0].phase.startswith("waiting for best")
+
+
+def test_observe_needs_as_many_green_barcodes_as_best():
+    tr = make(min_barcodes=2, stable_frames=1, observe_s=1.0)
+    frames = ([(label(400, LABEL_A), 90)] * 15                # best: 4 green
+              + [(label(400, LABEL_A[:3]), 99)] * 20          # sharper, but only 3 visible+green
+              + [(label(400, LABEL_A), 95)] * 3)              # 4 green again, 95 >= 0.95*90
+    trig = [(t, e) for t, e in feed_sharp(tr, frames) if e.kind == TRIGGER]
+    assert len(trig) == 1 and trig[0][1].values == sorted(LABEL_A) and trig[0][0] >= 2.3
+
+
+def test_moving_label_is_not_captured_until_steady():
+    tr = make(min_barcodes=4, stable_frames=1, observe_s=1.0)
+    frames = ([(label(400, LABEL_A), 100)] * 15
+              + [(label(400 + 10 * k, LABEL_A), 100) for k in range(10)]   # sliding: not steady
+              + [(label(500, LABEL_A), 100)] * 3)
+    trig = [(t, e) for t, e in feed_sharp(tr, frames) if e.kind == TRIGGER]
+    assert len(trig) == 1 and trig[0][0] >= 25 / 15
+
+
+def test_no_live_picture_no_capture():
+    tr = make(min_barcodes=4, stable_frames=1)
+    ev = []
+    for i in range(30):  # e.g. a still image of a scanned sticker shown on the page
+        ev += tr.update(label(400, LABEL_A), i / 15, can_trigger=False)
+    assert not kinds(ev, TRIGGER) and tr.tracks[0].phase == "no live picture"
+    ev = tr.update(label(400, LABEL_A), 2.0, can_trigger=True)
+    assert len(kinds(ev, TRIGGER)) == 1
+
+
+def test_live_check_on_screen_frames(tmp_path):
+    import numpy as np
+
+    cfg = load_config(None, {"calibration_file": None, "source": {"type": "screen"},
+                             "logging": {"dir": str(tmp_path)}})
+    p = Pipeline(cfg)
+    still = np.full((200, 400, 3), 120, np.uint8)
+    assert [p.process(still.copy(), i / 15).live for i in range(10)] == [False] * 10
+    rng = np.random.default_rng(0)
+    live = [p.process((still + rng.integers(0, 3, still.shape)).astype(np.uint8), 1 + i / 15).live
+            for i in range(5)]
+    assert live[1:] == [True] * 4
+    later = [p.process(still.copy(), 3 + i).live for i in range(3)]   # frozen for > 1 s
+    assert later[-1] is False
+
+
+def test_button_near_picture():
+    from conveyor_capture.triggers import button_near_picture
+
+    picture = {"left": 380, "top": 600, "width": 1460, "height": 570}      # camera picture
+    assert button_near_picture((1683, 1220, 1840, 1275), picture)          # button in the window
+    assert not button_near_picture((1850, 1250, 1950, 1300), picture)      # page button beside it
+    assert not button_near_picture((1683, 1500, 1840, 1550), picture)      # far below
+
+
+def test_click_cancelled_when_label_gone(tmp_path):
+    cfg = load_config(None, {"calibration_file": None, "source": {"type": "screen"},
+                             "logging": {"dir": str(tmp_path)}})
+    app = App(cfg, source=SyntheticSource([]), trigger=LogOnlyTrigger())
+    app.pipeline.tracker = make()
+    app._last_frame_t = 10.0
+    assert app._click_guard({"track_id": 1}) == "label no longer in view"
+    app.pipeline.tracker.update(label(400, LABEL_A), 9.9)
+    assert app._click_guard({"track_id": app.pipeline.tracker.tracks[0].id}) is None
+    app.pipeline.live = False
+    assert app._click_guard({"track_id": app.pipeline.tracker.tracks[0].id}) == "no live camera picture"
+    app.logger.close()
+
+
+def test_station_real_images_observe_then_capture(tmp_path):
+    cfg = _station_cfg(tmp_path, readable={"min_barcodes": 4, "cooldown_s": 0.5, "observe_s": 2.0})
+    p = Pipeline(cfg)
+    trig = []
+    for frame, t in station_frames([LABEL_A, LABEL_B], still_frames=150):  # 5 s still each
+        trig += [(t, e) for e in p.process(frame, t).events if e.kind == TRIGGER]
+    assert [e.values[-1] for _, e in trig] == ["S77120034", "S77120035"]
+    assert all("matches best frame" in e.reason for _, e in trig)

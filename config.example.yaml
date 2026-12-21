@@ -33,6 +33,8 @@ source:
     monitor: 1
     fps: 20
     crop_to_zone: true           # after calibrate, grab only the zone (much faster)
+    live_check: true             # capture only while the picture is a live camera picture
+    live_min_changed: 0.05
 
   camera:
     index: 0                     # see `conveyor-capture list-cameras`
@@ -73,6 +75,10 @@ readable:
   required_prefixes: []          # e.g. [P, Q]: these must have been read
   cooldown_s: 3.0                # no capture for this long after one (time to change label);
                                  # a label that turns green meanwhile is captured right after
+  observe_s: 4.0                 # watch the label this long and remember its best frame
+                                 # (most barcodes green, then sharpest); 0 = capture at once
+  match_ratio: 0.95              # then capture when the live frame is this sharp vs the best
+  steady_px: 3                   # ...and the label moves at most this much between frames
 
 # ---------------------------------------------------------------------------
 # Barcode detection
@@ -162,6 +168,7 @@ trigger:
   button_auto_id: null
   button_control_type: Button
   button_index: null             # several buttons with the same name? see `find-button`
+  button_near_picture: true      # screen mode: only press a button under the camera picture
 
   # mouse method (relative to the window when window_title_re is set)
   click_x: null
