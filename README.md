@@ -1,3 +1,18 @@
+mode: shadow
+source:
+  type: screen
+  screen:
+    window_title_re: ".*RECOCR.*"
+zone:
+  trigger_mode: readable
+readable:
+  min_barcodes: 3
+trigger:
+  method: key
+  key: "enter"
+  window_title_re: ".*RECOCR.*"
+
+
 # Conveyor Capture Automation
 
 Automatic capture trigger for conveyor label photos. It watches the live view of the
