@@ -1,16 +1,8 @@
-mode: shadow
-source:
-  type: screen
-  screen:
-    window_title_re: ".*RECOCR.*"
-zone:
-  trigger_mode: readable
-readable:
-  min_barcodes: 3
-trigger:
-  method: key
-  key: "enter"
-  window_title_re: ".*RECOCR.*"
+"C:\Program Files\ConveyorCapture\conveyor-capture.exe" find-button ".*RECOCR.*" "Scan sticker"
+
+{mode: shadow, source: {type: screen, screen: {window_title_re: ".*RECOCR.*"}}, zone: {trigger_mode: readable}, readable: {min_barcodes: 3}, trigger: {method: uia, button_title: "Scan sticker", button_index: 1, window_title_re: ".*RECOCR.*"}}
+
+"C:\Program Files\ConveyorCapture\conveyor-capture.exe" --config "C:\ProgramData\ConveyorCapture\config.yaml" test-trigger
 
 
 "C:\Program Files\ConveyorCapture\conveyor-capture.exe" --config "C:\ProgramData\ConveyorCapture\config.yaml" calibrate
