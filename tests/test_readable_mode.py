@@ -107,7 +107,8 @@ def test_required_prefixes():
 
 def _station_cfg(tmp_path, **over):
     base = {"calibration_file": None, "zone": {"trigger_mode": "readable"},
-            "readable": {"min_barcodes": 4}, "logging": {"dir": str(tmp_path), "snapshots": False},
+            "readable": {"min_barcodes": 4, "cooldown_s": 0.5},
+            "logging": {"dir": str(tmp_path), "snapshots": False},
             "ui": {"preview": False}}
     base.update(over)
     return load_config(None, base)
@@ -189,3 +190,56 @@ def test_preview_is_placed_outside_the_captured_area(tmp_path, monkeypatch):
     assert x >= 1300 or y >= 700 or y + w * 600 / 1300 <= 100  # clear of the captured area
     assert x + w <= 1920
     app.logger.close()
+
+
+# --- cooldown after a capture (two stickers on one material) -------------------------------
+
+STICKER_2 = ["1PRC0402FR-0710KL", "Q10000", "4LTW", "9D2541"]  # second sticker, other barcodes
+
+
+def test_cooldown_waits_then_captures_second_sticker():
+    """The operator flips to the second sticker 1 s after the first capture: no click during the
+    3 s cooldown, then one click for the second sticker as soon as the cooldown ends."""
+    tr = make(min_barcodes=4, stable_frames=1, cooldown_s=3.0)
+    first = [label(400, LABEL_A)] * 15                       # captured at once
+    second = [label(400, STICKER_2)] * 120                   # shown from t=0.5 s for 4 s
+    ev, _ = feed(tr, first + second)
+    trig = kinds(ev, TRIGGER)
+    assert [t.values for t in trig] == [sorted(LABEL_A), sorted(STICKER_2)]
+    assert trig[1].time - trig[0].time >= 3.0
+    assert not kinds(ev, SUPPRESSED)
+
+
+def test_same_sticker_after_flash_is_not_captured_again():
+    """After the click the screen flashes (label gone for a moment); the label comes back as a new
+    track and now also reads a barcode that was not read at the capture. Still one capture."""
+    tr = make(min_barcodes=3, stable_frames=1, cooldown_s=3.0)
+    before = [label(400, LABEL_A[:3])] * 5                   # captured with 3 of its 4 barcodes
+    after_capture = [label(400, LABEL_A)] * 10               # 4th barcode read after the click
+    flash = [[] for _ in range(30)]                          # 1 s: track ends
+    back = [label(405, LABEL_A)] * 120                       # same sticker, 4 s
+    ev, _ = feed(tr, before + after_capture + flash + back)
+    assert len(kinds(ev, TRIGGER)) == 1
+    assert len(kinds(ev, SUPPRESSED)) == 1
+
+
+def test_extra_barcode_read_only_on_the_returning_label_is_still_the_same_label():
+    """Captured with 3 barcodes; after a flash the same label returns and now also the square code
+    reads. One barcode list contains the other, so it is the same label."""
+    tr = make(min_barcodes=3, stable_frames=1, cooldown_s=1.0)
+    ev, _ = feed(tr, [label(400, LABEL_A[:3])] * 5 + [[] for _ in range(30)] + [label(400, LABEL_A)] * 90)
+    assert len(kinds(ev, TRIGGER)) == 1 and len(kinds(ev, SUPPRESSED)) == 1
+
+
+def test_next_reel_in_same_spot_without_gap_is_captured():
+    tr = make(min_barcodes=4, stable_frames=1, cooldown_s=1.0)
+    ev, _ = feed(tr, [label(400, LABEL_A)] * 20 + [label(400, LABEL_B)] * 60)
+    assert [t.values[-1] for t in kinds(ev, TRIGGER)] == ["S77120034", "S77120035"]
+
+
+def test_zero_cooldown_allows_immediate_next_label():
+    tr = make(min_barcodes=4, stable_frames=1, cooldown_s=0.0)
+    # only the built-in 0.3 s minimum gap (dedupe.min_interval_ms) remains
+    ev, _ = feed(tr, [label(400, LABEL_A)] * 5 + [label(400, STICKER_2)] * 15)
+    trig = kinds(ev, TRIGGER)
+    assert len(trig) == 2 and trig[1].time - trig[0].time < 0.5

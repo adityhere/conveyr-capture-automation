@@ -90,6 +90,8 @@ def draw_overlay(frame: np.ndarray, pipeline: Pipeline, result: Optional[FrameRe
             if readable_mode and track.state == "tracking":
                 label = f"#{track.id} ready {min(track.ready_streak, tr.readable.stable_frames)}" \
                         f"/{tr.readable.stable_frames}"
+                if track.waiting:
+                    label = f"#{track.id} waiting (cooldown)"
             cv2.putText(img, label, (x0, max(15, y0 - 12)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
     if result is not None:
         for d in result.detections:

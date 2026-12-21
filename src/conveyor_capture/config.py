@@ -104,6 +104,11 @@ class ReadableConfig:
     stable_frames: int = 3
     # Barcode prefixes that must have been read, e.g. ["P", "Q"].
     required_prefixes: list = field(default_factory=list)
+    # Seconds after a capture during which nothing is captured, so the operator can
+    # change to the next label (e.g. the second sticker on the same material). A label
+    # that becomes readable during the cooldown is not lost: it is captured as soon as
+    # the cooldown ends, if it is still readable then.
+    cooldown_s: float = 3.0
 
 
 @dataclass
@@ -318,6 +323,7 @@ def validate(cfg: Config) -> None:
     check(cfg.zone.trigger_mode in TRIGGER_MODES, f"zone.trigger_mode must be one of {TRIGGER_MODES}")
     check(cfg.readable.min_barcodes >= 1, "readable.min_barcodes must be >= 1")
     check(cfg.readable.stable_frames >= 1, "readable.stable_frames must be >= 1")
+    check(cfg.readable.cooldown_s >= 0, "readable.cooldown_s must be >= 0")
     check(cfg.trigger.button_index is None or cfg.trigger.button_index >= 0, "trigger.button_index must be >= 0")
     for name in ("rect",):
         r = getattr(cfg.zone, name)

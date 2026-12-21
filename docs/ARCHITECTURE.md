@@ -33,10 +33,17 @@ belt: two labels side by side across the belt would be treated as one.
 
 For labels placed under the camera or held still, a label is captured when, for
 `readable.stable_frames` frames in a row, at least `readable.min_barcodes` of its barcodes are
-read, none is unreadable, and the label lies fully inside the zone. It is captured once while it
-stays in view. Because every barcode was read, the values identify the label: the same label
-shown again within `dedupe.window_s` (for example after a hand covered it) is not captured again,
-while the next reel with the same part number but another serial or lot is.
+read, none is unreadable, and the label lies fully inside the zone. After a capture nothing is captured for
+`readable.cooldown_s` (default 3 s), giving the operator time to show the next label; a label
+that becomes readable during the cooldown waits and is captured when it ends.
+
+Because every barcode was read, the values identify the label. Two reads are the *same label*
+when one barcode list contains the other (a barcode such as a 2D code may be read in one frame and
+not in another); such a label is not captured again within `dedupe.window_s`, also after it left
+the view and came back. A label with a barcode the captured one lacks (the second sticker on the
+material, the next reel with another serial or lot) is a *different label* and is captured, also
+when it appears in exactly the same place. Set `readable.min_barcodes` to the number of barcodes
+on the label, so every capture holds the complete list.
 
 ### Line mode (`zone.trigger_mode: line`, default)
 

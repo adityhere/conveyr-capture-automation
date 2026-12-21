@@ -61,6 +61,10 @@ class Track:
     vel: Optional[float] = None
     # readable mode: frames in a row in which every barcode of the label was read.
     ready_streak: int = 0
+    # readable mode: readable, but waiting for the cooldown after the previous capture.
+    waiting: bool = False
+    # readable mode: barcodes of the label this track captured (or was found to duplicate).
+    record: Optional[frozenset] = None
 
     def predicted_pos(self, t: float) -> float:
         return self.pos + (self.vel or 0.0) * max(0.0, t - self.last_seen)
@@ -235,12 +239,20 @@ class Tracker:
                 track.frames += 1
             used_tracks.add(track.id)
             self.assignments[gi] = track.id
-            track.values |= group.values
+            if self.zone.trigger_mode == "readable" and track.record is not None and group.values:
+                # A captured label: learn barcodes read later (e.g. the square code), but only from
+                # frames that are mostly this label, never from the next sticker shown in its place.
+                if 2 * len(group.values & track.record) > len(group.values):
+                    track.values |= group.values
+            else:
+                track.values |= group.values
             track.max_barcodes = max(track.max_barcodes, len(group.detections))
             track.max_undecoded = max(track.max_undecoded, group.n_undecoded)
             ev = self._check_trigger(track, t, group)
             if ev:
                 events.append(ev)
+            if track.state == "triggered" and self.zone.trigger_mode == "readable":
+                self._refresh_recent(track)
 
         self._merge_duplicates(used_tracks, t)
 
@@ -402,27 +414,55 @@ class Tracker:
                 return False
         return all(any(v.startswith(p) for v in track.values) for p in r.required_prefixes)
 
+    @staticmethod
+    def _same_label(a: frozenset, b: frozenset) -> bool:
+        """Two complete reads of the same label: one barcode list contains the other (a barcode
+        such as the square code may be read in one frame and not in another). Labels that each
+        have a barcode the other lacks (another serial, lot or sticker) are different."""
+        return bool(a) and bool(b) and (a <= b or a >= b)
+
     def _check_readable(self, track: Track, t: float, group: Optional[LabelGroup]) -> Optional[Event]:
-        track.ready_streak = track.ready_streak + 1 if self._label_readable(track, group) else 0
+        readable = self._label_readable(track, group)
+        current = frozenset(d.text for d in group.detections if d.text) if group is not None else frozenset()
+        if track.record is not None:
+            if not (readable and not self._same_label(current, track.record)):
+                return None  # still the label already handled
+            # Another label in the same place (second sticker, next reel): start over with it.
+            track.state, track.record = "tracking", None
+            track.values = set(current)
+            track.ready_streak = 0
+        track.ready_streak = track.ready_streak + 1 if readable else 0
         if track.ready_streak < self.readable.stable_frames:
+            track.waiting = False
             return None
-        if self._last_fire is not None and (t - self._last_fire) * 1000 < self.dedupe.min_interval_ms:
-            track.state = "suppressed"
-            return self._event(SUPPRESSED, track, t, reason="min_interval")
-        # Every barcode is read, so the values identify the label: the same label shown again
-        # (e.g. a hand covered it for a moment) is not captured twice within dedupe.window_s.
-        values = frozenset(track.values)
+        # Cooldown after the previous capture: wait (the label stays a candidate) instead of
+        # giving up on it, so the next sticker shown during the cooldown is captured after it.
+        wait = max(self.readable.cooldown_s, self.dedupe.min_interval_ms / 1000.0)
+        if self._last_fire is not None and t - self._last_fire < wait:
+            track.waiting = True
+            return None
+        track.waiting = False
+        values = frozenset(track.values) | current
         for _, seen, tid in self._recent_labels:
-            if values <= seen:
-                track.state = "suppressed"
+            if self._same_label(values, seen):
+                track.state, track.record = "suppressed", seen
                 return self._event(SUPPRESSED, track, t, reason=f"same label as #{tid} (same barcodes)")
-        track.state = "triggered"
+        track.state, track.record = "triggered", values
         track.trigger_time = t
         self._register_fire(track, t)
         self._recent_labels.append((t, values, track.id))
         return self._event(TRIGGER, track, t, reason=f"all barcodes read for {track.ready_streak} frames")
 
+    def _refresh_recent(self, track: Track) -> None:
+        """readable mode: add barcodes read after the capture to the captured label's list, so a
+        duplicate track of the same label (e.g. after the screen flashed) is recognised."""
+        track.record = frozenset(track.values)
+        self._recent_labels = [(ts, vals | track.record, tid) if tid == track.id
+                               else (ts, vals, tid) for ts, vals, tid in self._recent_labels]
+
     def _check_trigger(self, track: Track, t: float, group: Optional[LabelGroup] = None) -> Optional[Event]:
+        if self.zone.trigger_mode == "readable" and track.record is not None:
+            return self._check_readable(track, t, group)  # may re-arm for a new label in its place
         if track.state != "tracking" or track.frames < self.det.min_frames:
             if self.zone.trigger_mode == "readable" and track.state == "tracking":
                 # Count readable frames from the start; min_frames only delays the decision.

@@ -71,6 +71,8 @@ readable:
   require_inside: true           # the whole label must be inside the zone
   stable_frames: 3               # frames in a row (label steady)
   required_prefixes: []          # e.g. [P, Q]: these must have been read
+  cooldown_s: 3.0                # no capture for this long after one (time to change label);
+                                 # a label that turns green meanwhile is captured right after
 
 # ---------------------------------------------------------------------------
 # Barcode detection
