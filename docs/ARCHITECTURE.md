@@ -43,6 +43,19 @@ frame that is all green, has as many green barcodes as the best frame, is at lea
 previous frame. If no frame gets that good it keeps waiting and never captures a worse one; the
 preview shows why (`waiting for best: 82% sharp`, `hold still`).
 
+A barcode counts towards the best frame only if it was read in at least a fifth of the all-green
+frames of the observe phase, and the single sharpest frame is ignored, so one misread or one freak
+frame cannot set a target the label never reaches again.
+
+**Tilted labels** (`detection.straighten`). zxing reads 1D barcodes only within about 10 degrees of
+horizontal or vertical. Barcodes that OpenCV locates but zxing has not read are turned upright
+using their corners and read again, so labels are read at any angle.
+
+**Failed clicks.** If the button was certainly not pressed (not found, hidden, click cancelled) the
+label is not counted as captured and the click is retried after 1, 2, 4, 8, then every 10 s. If the
+press itself reported an error, the page may already have reacted, so it is not repeated; the
+status bar shows `LAST CLICK FAILED` with the reason.
+
 **Live picture and click safety** (screen mode). Captures are decided only while the zone shows
 a live picture: a camera picture changes slightly in every frame, a still image (for example a
 scanned sticker shown on the page) does not. Just before pressing, the click is cancelled if the
@@ -56,8 +69,8 @@ that becomes readable during the cooldown waits and is captured when it ends.
 
 Because every barcode was read, the values identify the label. Two reads are the *same label*
 when one barcode list contains the other (a barcode such as a 2D code may be read in one frame and
-not in another); such a label is not captured again within `dedupe.window_s`, also after it left
-the view and came back. A label with a barcode the captured one lacks (the second sticker on the
+not in another); such a label is not captured again until it has been out of view for
+`dedupe.window_s`. A label with a barcode the captured one lacks (the second sticker on the
 material, the next reel with another serial or lot) is a *different label* and is captured, also
 when it appears in exactly the same place. Set `readable.min_barcodes` to the number of barcodes
 on the label, so every capture holds the complete list.

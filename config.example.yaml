@@ -92,6 +92,8 @@ detection:
   try_invert: false              # light-on-dark barcodes too (rare; doubles decoding time)
   scale: 1.0                     # 1.5-2.0 helps small barcodes in a screen preview
   detect_undecoded: true         # still trigger on barcodes too blurred to decode
+  straighten: true               # turn tilted barcodes upright and read them (any angle)
+  straighten_budget_ms: 60       # per frame
   group_gap_factor: 1.5          # barcodes closer than this x barcode height = one label
   min_frames: 2                  # frames a label must be seen before it can trigger
   max_jump: 0.2                  # max move between frames, fraction of zone diagonal
@@ -201,6 +203,7 @@ logging:
   dir: logs                      # relative to this file
   snapshots: true                # save a JPEG of each label at the moment of capture
   snapshot_quality: 80
+  keep_photos_days: 30           # delete older photos (snapshots, best); 0 = keep forever
   level: INFO
   central_url: null              # e.g. http://server:8080/events - every event is POSTed as JSON
   central_timeout_s: 3.0

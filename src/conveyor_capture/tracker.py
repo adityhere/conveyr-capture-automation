@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import itertools
 import math
+from collections import Counter
 from dataclasses import dataclass, field
-from typing import Optional, Sequence
+from typing import Iterable, Optional, Sequence
 
 from conveyor_capture.config import DedupeConfig, DetectionConfig, ReadableConfig, ZoneConfig
 from conveyor_capture.detector import overlap_ratio
@@ -38,6 +39,8 @@ JOIN_GAP_FACTOR = 3.5
 # A label overlapping a captured label's stretch of belt by this much (of the shorter span)
 # is the same carton and is not captured again.
 SAME_STRETCH_OVERLAP = 0.3
+# Observe phase: a barcode must be read in this fraction of the all-green frames to count.
+CONFIRM_FRACTION = 0.2
 # A track not seen this frame whose predicted position is past this point has left the view.
 EXIT_POS = 1.15
 
@@ -73,9 +76,18 @@ class Track:
     best_green: int = 0
     best_sharp: float = 0.0
     phase: str = ""
+    # All-green frames of the observe phase as (barcodes, sharpness); the barcodes confirmed by
+    # them (None until the phase has ended).
+    observed: list = field(default_factory=list)
+    confirmed: Optional[frozenset] = None
+    # Clicks that failed before the button was pressed, and when to try again.
+    failed_clicks: int = 0
+    retry_at: float = 0.0
 
     def reset_observe(self) -> None:
         self.observe_start, self.best_green, self.best_sharp, self.phase = None, 0, 0.0, ""
+        self.observed, self.confirmed = [], None
+        self.failed_clicks, self.retry_at = 0, 0.0
 
     def predicted_pos(self, t: float) -> float:
         return self.pos + (self.vel or 0.0) * max(0.0, t - self.last_seen)
@@ -117,6 +129,7 @@ class Tracker:
         self.tracks: list[Track] = []
         self._ids = itertools.count(1)
         self._last_fire: Optional[float] = None
+        self._previous_fire: Optional[float] = None
         self._recent_unique: list[tuple] = []  # (time, set of unique values)
         # Group index -> track id for the last update (used to score frames per label).
         self.assignments: dict = {}
@@ -272,8 +285,8 @@ class Tracker:
             ev = self._check_trigger(track, t, group)
             if ev:
                 events.append(ev)
-            if track.state == "triggered" and self.zone.trigger_mode == "readable":
-                self._refresh_recent(track)
+            if track.record is not None and self.zone.trigger_mode == "readable":
+                self._refresh_recent(track, group.values, t)
 
         self._merge_duplicates(used_tracks, t)
 
@@ -459,9 +472,12 @@ class Tracker:
             if track.observe_start is not None:
                 track.phase = "not all green"
             return None
-        match_note = self._observe_and_match(track, t, len(current))
+        match_note = self._observe_and_match(track, t, current)
         if match_note is None:
             track.waiting = False
+            return None
+        if t < track.retry_at:
+            track.phase = f"click failed, retrying in {track.retry_at - t:.0f} s"
             return None
         # Cooldown after the previous capture: wait (the label stays a candidate) instead of
         # giving up on it, so the next sticker shown during the cooldown is captured after it.
@@ -470,7 +486,9 @@ class Tracker:
             track.waiting = True
             return None
         track.waiting = False
-        values = frozenset(track.values) | current
+        # After an observe phase only barcodes confirmed by it count, not a one-off misread.
+        values = track.confirmed if track.confirmed else frozenset(track.values) | current
+        track.values = set(values)
         for _, seen, tid in self._recent_labels:
             if self._same_label(values, seen):
                 track.state, track.record = "suppressed", seen
@@ -482,7 +500,22 @@ class Tracker:
         self._recent_labels.append((t, values, track.id))
         return self._event(TRIGGER, track, t, reason=match_note)
 
-    def _observe_and_match(self, track: Track, t: float, n_green: int) -> Optional[str]:
+    def _learn_best(self, track: Track) -> None:
+        """End of the observe phase: what does this label look like at its best?
+
+        A barcode counts only if it was read in several frames, and the sharpest single frame is
+        ignored: one misread or one freak frame would set a target the label never reaches again."""
+        n = len(track.observed)
+        seen = Counter(v for values, _ in track.observed for v in values)
+        need = max(2, math.ceil(CONFIRM_FRACTION * n)) if n > 2 else 1
+        track.confirmed = frozenset(v for v, c in seen.items() if c >= need)
+        track.best_green = max((len(v & track.confirmed) for v, _ in track.observed), default=0)
+        sharp = sorted((s for v, s in track.observed
+                        if len(v & track.confirmed) == track.best_green), reverse=True)
+        track.best_sharp = sharp[min(1, len(sharp) - 1)] if sharp else 0.0
+        track.observed = []
+
+    def _observe_and_match(self, track: Track, t: float, current: frozenset) -> Optional[str]:
         """Observe phase, then wait for a frame as good as the best one. Returns the reason text
         when this frame should be captured, None otherwise (track.phase says why)."""
         r = self.readable
@@ -492,10 +525,12 @@ class Tracker:
             track.observe_start = t
         elapsed = t - track.observe_start
         if elapsed < r.observe_s:
-            if (n_green, track.sharp) > (track.best_green, track.best_sharp):
-                track.best_green, track.best_sharp = n_green, track.sharp
+            track.observed.append((current, track.sharp))
             track.phase = f"observing {elapsed:.1f}/{r.observe_s:g} s"
             return None
+        if track.confirmed is None:
+            self._learn_best(track)
+        n_green = len(current & track.confirmed)
         pct = 100.0 * track.sharp / track.best_sharp if track.best_sharp > 0 else 100.0
         if n_green < track.best_green:
             track.phase = f"waiting for best: {n_green}/{track.best_green} barcodes"
@@ -510,12 +545,37 @@ class Tracker:
         return (f"matches best frame of the {r.observe_s:g} s observe phase: {n_green} barcodes, "
                 f"{pct:.0f}% as sharp, after {elapsed:.1f} s")
 
-    def _refresh_recent(self, track: Track) -> None:
-        """readable mode: add barcodes read after the capture to the captured label's list, so a
-        duplicate track of the same label (e.g. after the screen flashed) is recognised."""
-        track.record = frozenset(track.values)
-        self._recent_labels = [(ts, vals | track.record, tid) if tid == track.id
-                               else (ts, vals, tid) for ts, vals, tid in self._recent_labels]
+    def _refresh_recent(self, track: Track, seen_now: Iterable[str], t: float) -> None:
+        """readable mode: a handled label is still in view. Restart its duplicate memory, so
+        dedupe.window_s counts from when it was last seen, however long it stays; and add barcodes
+        read after the capture, so its duplicate tracks are recognised."""
+        seen_now = frozenset(seen_now)
+        if seen_now and 2 * len(seen_now & track.record) <= len(seen_now):
+            return  # mostly another label's barcodes
+        old = track.record
+        if track.state == "triggered":
+            track.record = frozenset(track.values)
+        self._recent_labels = [
+            (t, vals | track.record, tid) if tid == track.id or vals == old else (ts, vals, tid)
+            for ts, vals, tid in self._recent_labels]
+
+    def click_failed(self, track_id: int, t: float) -> bool:
+        """readable mode: the button was NOT pressed, so the label is not captured after all. Forget
+        the capture and try again shortly. Returns False if the label has already left the view (it
+        is then captured normally when it is shown again)."""
+        if self.zone.trigger_mode != "readable":
+            return False
+        known = any(tid == track_id for _, _, tid in self._recent_labels)
+        self._recent_labels = [r for r in self._recent_labels if r[2] != track_id]
+        if known:
+            self._last_fire = self._previous_fire
+        track = next((tr for tr in self.tracks if tr.id == track_id and tr.state == "triggered"), None)
+        if track is None:
+            return False
+        track.state, track.record, track.trigger_time = "tracking", None, None
+        track.failed_clicks += 1
+        track.retry_at = t + min(10.0, 2.0 ** (track.failed_clicks - 1))
+        return True
 
     def _check_trigger(self, track: Track, t: float, group: Optional[LabelGroup] = None) -> Optional[Event]:
         if self.zone.trigger_mode == "readable" and track.record is not None:
@@ -581,7 +641,7 @@ class Tracker:
         return None
 
     def _register_fire(self, track: Track, t: float) -> None:
-        self._last_fire = t
+        self._previous_fire, self._last_fire = self._last_fire, t
         self._remember_unique(track, t)
 
     def _remember_unique(self, track: Track, t: float) -> None:

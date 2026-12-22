@@ -97,6 +97,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[list] = None) -> int:
+    """Run a command; any error ends in a short message instead of a technical traceback."""
+    try:
+        return _main(argv)
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Details", exc_info=True)
+        _report_fatal(f"Error: {exc}")
+        return 1
+
+
+def _main(argv: Optional[list] = None) -> int:
     args = build_parser().parse_args(argv)
     command = args.command or "run"
 

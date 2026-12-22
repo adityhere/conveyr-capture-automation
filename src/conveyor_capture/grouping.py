@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from statistics import median
 from typing import Sequence
 
 from conveyor_capture.detector import Detection
@@ -27,8 +28,9 @@ class LabelGroup:
         return sum(1 for d in self.detections if not d.text)
 
 
-def _near(a: Detection, b: Detection, gap_factor: float) -> bool:
-    gap = gap_factor * min(a.short_side, b.short_side)
+def _near(a: Detection, b: Detection, gap_factor: float, typical: float) -> bool:
+    # At least the typical height: a barcode reported as a thin sliver still belongs to its label.
+    gap = gap_factor * max(typical, min(a.short_side, b.short_side))
     ax0, ay0, ax1, ay1 = a.box
     bx0, by0, bx1, by1 = b.box
     dx = max(0.0, max(ax0, bx0) - min(ax1, bx1))
@@ -39,6 +41,7 @@ def _near(a: Detection, b: Detection, gap_factor: float) -> bool:
 def group_detections(dets: Sequence[Detection], gap_factor: float) -> list[LabelGroup]:
     n = len(dets)
     parent = list(range(n))
+    typical = median(d.short_side for d in dets) if dets else 0.0
 
     def find(i: int) -> int:
         while parent[i] != i:
@@ -48,7 +51,7 @@ def group_detections(dets: Sequence[Detection], gap_factor: float) -> list[Label
 
     for i in range(n):
         for j in range(i + 1, n):
-            if _near(dets[i], dets[j], gap_factor):
+            if _near(dets[i], dets[j], gap_factor, typical):
                 parent[find(i)] = find(j)
 
     clusters: dict = {}

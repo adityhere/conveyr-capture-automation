@@ -39,11 +39,15 @@ class App:
         self.logger = EventLogger(
             cfg.resolve_path(cfg.logging.dir), cfg.line_id, cfg.logging.snapshots,
             cfg.logging.snapshot_quality, cfg.logging.central_url, cfg.logging.central_timeout_s,
+            cfg.logging.keep_photos_days,
         )
         self.mode = cfg.mode
         self.paused = False
         self._stop = threading.Event()
         self._manual_q: queue.Queue = queue.Queue()
+        # Track ids whose click failed before the button was pressed (from the click thread).
+        self._failed_q: queue.Queue = queue.Queue()
+        self._click_error = ""
         self._trigger = trigger
         self.worker: Optional[TriggerWorker] = None
         self._fire_started: float = -1e9
@@ -94,9 +98,22 @@ class App:
     def _on_fire_result(self, record: dict) -> None:
         if record.get("fired"):
             self.counts["fired"] += 1
+            self._click_error = ""
         else:
             self.counts["failed"] += 1
+            self._click_error = str(record.get("error", ""))
+            if record.get("not_pressed") and record.get("track_id") is not None:
+                self._failed_q.put(record["track_id"])
         self.logger.write(record)
+
+    def _drain_failed_clicks(self, t: float) -> None:
+        while True:
+            try:
+                track_id = self._failed_q.get_nowait()
+            except queue.Empty:
+                return
+            if self.pipeline.tracker and self.pipeline.tracker.click_failed(track_id, t):
+                log.info("Label #%s was not captured; trying again shortly", track_id)
 
     def _check_readability(self, readable: bool) -> None:
         """Warn when most recent labels had no readable barcode: the picture is too blurred or
@@ -232,6 +249,8 @@ class App:
                 if getattr(self.source, "unconfigured", False) else "")
         if self.unreadable_warning:
             warn += "LABELS UNREADABLE - check focus/exposure/light | "
+        if self._click_error:
+            warn += f"LAST CLICK FAILED: {self._click_error[:60]} | "
         if not self.pipeline.live:
             warn += "NO LIVE CAMERA PICTURE (camera window closed?) - not capturing | "
         return (f"{warn}{mode} | {self.fps:4.1f} fps, {self.proc_ms:3.0f} ms/frame | "
@@ -352,6 +371,7 @@ class App:
                 frame, t = item
                 last_t = t
                 self._last_frame_t = t
+                self._drain_failed_clicks(t)
                 result = self.pipeline.process(frame, t)
                 self.proc_ms = result.process_ms if not self.proc_ms else 0.9 * self.proc_ms + 0.1 * result.process_ms
                 for ev in result.events:

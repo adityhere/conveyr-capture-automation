@@ -134,6 +134,10 @@ class DetectionConfig:
     scale: float = 1.0
     # Also use OpenCV's detector to find barcodes too blurred to decode.
     detect_undecoded: bool = True
+    # Turn tilted barcodes upright before reading them (labels at any angle, e.g. on round
+    # reels). Needs detect_undecoded.
+    straighten: bool = True
+    straighten_budget_ms: float = 60.0  # per frame
     # Barcodes closer than gap_factor x barcode height belong to one label.
     group_gap_factor: float = 1.5
     # Frames a label must be seen in before it can trigger.
@@ -250,6 +254,9 @@ class LoggingConfig:
     dir: str = "logs"
     snapshots: bool = True
     snapshot_quality: int = 80
+    # Delete photos (snapshots/ and best/) older than this many days; 0 = keep forever.
+    # The event logs are small and are never deleted.
+    keep_photos_days: int = 30
     level: str = "INFO"
     # Optional central server: every event is POSTed there as JSON.
     central_url: Optional[str] = None
@@ -352,6 +359,8 @@ def validate(cfg: Config) -> None:
     check(cfg.detection.formats, "detection.formats must list at least one format")
     check(cfg.detection.scale > 0, "detection.scale must be > 0")
     check(cfg.detection.min_frames >= 1, "detection.min_frames must be >= 1")
+    check(cfg.detection.straighten_budget_ms > 0, "detection.straighten_budget_ms must be > 0")
+    check(cfg.logging.keep_photos_days >= 0, "logging.keep_photos_days must be >= 0")
     check(0 < cfg.detection.max_jump <= 2, "detection.max_jump must be in (0, 2]")
     d = cfg.deblur
     check(2 <= d.min_length <= d.max_length <= 80, "deblur lengths must satisfy 2 <= min_length <= max_length <= 80")
@@ -379,6 +388,25 @@ def validate(cfg: Config) -> None:
         from conveyor_capture.keyspec import parse_key_spec
 
         parse_key_spec(cfg.manual.key or t.key)
+
+
+def _read_yaml(path: Path) -> dict:
+    """Read a settings file; a typing mistake becomes a short, readable ConfigError."""
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        what = getattr(exc, "problem", None) or "not valid"
+        raise ConfigError(f"{path} has a typing mistake{where}: {what}. Check line breaks, commas, "
+                          "brackets and straight quotes (\").") from exc
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"{path} is not saved as UTF-8 text") from exc
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path} does not contain settings (expected 'name: value')")
+    return data
 
 
 def apply_screen_crop(cfg: Config) -> bool:
@@ -409,7 +437,7 @@ def load_config(path: Optional[str | Path], overrides: Optional[dict] = None,
         p = Path(path).expanduser().resolve()
         if not p.exists():
             raise ConfigError(f"Config file not found: {p}")
-        data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        data = _read_yaml(p)
         base_dir = p.parent
     cal_name = data.get("calibration_file", Config.calibration_file)
     if cal_name:
@@ -417,14 +445,17 @@ def load_config(path: Optional[str | Path], overrides: Optional[dict] = None,
         if not cal_path.is_absolute():
             cal_path = base_dir / cal_path
         if cal_path.exists():
-            cal = yaml.safe_load(cal_path.read_text(encoding="utf-8")) or {}
+            cal = _read_yaml(cal_path)
             data = _merge(data, {"zone": cal.get("zone", {})})
             log.info("Calibration loaded from %s", cal_path)
     if overrides:
         data = _merge(data, overrides)
-    cfg = _build(Config, data, "")
-    cfg.base_dir = base_dir
-    validate(cfg)
+    try:
+        cfg = _build(Config, data, "")
+        cfg.base_dir = base_dir
+        validate(cfg)
+    except TypeError as exc:  # e.g. text where a number belongs
+        raise ConfigError(f"a setting has the wrong kind of value ({exc})") from exc
     if screen_crop:
         apply_screen_crop(cfg)
     return cfg

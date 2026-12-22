@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import queue
+import shutil
 import threading
 import time
 import urllib.request
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -97,10 +98,39 @@ class CentralSender:
             self._spool([self._q.get_nowait()])
 
 
+def delete_old_photos(log_dir: Path, keep_days: int, today: Optional[date] = None) -> int:
+    """Delete the program's own dated photo folders (snapshots/YYYY-MM-DD, best/YYYY-MM-DD) older
+    than keep_days. Anything else in the log folder is left alone. Returns the number deleted."""
+    if keep_days <= 0:
+        return 0
+    oldest = (today or date.today()) - timedelta(days=keep_days)
+    deleted = 0
+    for kind in ("snapshots", "best"):
+        parent = Path(log_dir) / kind
+        if not parent.is_dir() or parent.is_symlink():
+            continue
+        for folder in parent.iterdir():
+            try:
+                day = datetime.strptime(folder.name, "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            if day < oldest and folder.is_dir() and not folder.is_symlink():
+                try:
+                    shutil.rmtree(folder)
+                    deleted += 1
+                except OSError as exc:
+                    log.warning("Could not delete old photos in %s: %s", folder, exc)
+    if deleted:
+        log.info("Deleted %d photo folder(s) older than %d days", deleted, keep_days)
+    return deleted
+
+
 class EventLogger:
     def __init__(self, log_dir: Path, line_id: str, snapshots: bool = True,
                  snapshot_quality: int = 80, central_url: Optional[str] = None,
-                 central_timeout_s: float = 3.0):
+                 central_timeout_s: float = 3.0, keep_photos_days: int = 0):
+        self.keep_photos_days = keep_photos_days
+        self._cleaned_on: Optional[date] = None
         self.dir = Path(log_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.line_id = line_id
@@ -138,6 +168,10 @@ class EventLogger:
         now = datetime.now().astimezone()
         full = {"ts": now.isoformat(timespec="milliseconds"), "line_id": self.line_id, **record}
         kind = record.get("kind", "?")
+        if self.keep_photos_days > 0 and self._cleaned_on != now.date():  # at start, then daily
+            self._cleaned_on = now.date()
+            threading.Thread(target=delete_old_photos, args=(self.dir, self.keep_photos_days),
+                             name="photo-cleanup", daemon=True).start()
         with self._lock:
             self.counts[kind] = self.counts.get(kind, 0) + 1
             with self._file(now).open("a", encoding="utf-8") as f:

@@ -23,12 +23,17 @@ from conveyor_capture.keyspec import parse_key_spec, to_pynput
 log = logging.getLogger(__name__)
 
 
+class NotPressed(RuntimeError):
+    """The press failed before anything was pressed, so trying again cannot capture twice."""
+
+
 class Trigger(ABC):
     name = "trigger"
 
     @abstractmethod
     def fire(self) -> None:
-        """Press the capture button once. Raises on failure."""
+        """Press the capture button once. Raises NotPressed if it certainly was not pressed, any
+        other exception if that is unknown."""
 
     def close(self) -> None:
         pass
@@ -59,7 +64,10 @@ class KeyTrigger(Trigger):
         if self.cfg.window_title_re and self.cfg.focus_window:
             from conveyor_capture.winutil import focus_window
 
-            focus_window(self.cfg.window_title_re)
+            try:
+                focus_window(self.cfg.window_title_re)
+            except Exception as exc:
+                raise NotPressed(f"cannot bring the window to the front: {exc}") from exc
             time.sleep(0.03)
         for m in self.mods:
             self.kb.press(m)
@@ -132,7 +140,8 @@ class UiaTrigger(Trigger):
             candidates = win.descendants()
         return select_button(candidates, self.cfg.button_title, self.cfg.button_auto_id, self.cfg.button_index)
 
-    def fire(self) -> None:
+    def _ready_button(self):
+        """Find the button and check that it is the right one and can be pressed."""
         for attempt in (1, 2):
             try:
                 if self._button is None:
@@ -147,16 +156,24 @@ class UiaTrigger(Trigger):
                     if not button_near_picture((r.left, r.top, r.right, r.bottom), picture):
                         raise RuntimeError("the button is not under the camera picture (camera window "
                                            "closed?); not pressed")
-                if hasattr(self._button, "invoke"):
-                    self._button.invoke()
-                else:
-                    self._button.click()
-                return
-            except Exception:
+                return self._button
+            except Exception as exc:
                 # The window or page may have changed; look the button up again once.
                 self._button = None
                 if attempt == 2:
-                    raise
+                    raise NotPressed(str(exc)) from exc
+
+    def fire(self) -> None:
+        button = self._ready_button()
+        try:
+            # Press exactly once: an error here can come after the page already reacted.
+            if hasattr(button, "invoke"):
+                button.invoke()
+            else:
+                button.click()
+        except Exception:
+            self._button = None
+            raise
 
 
 class MouseTrigger(Trigger):
@@ -176,7 +193,7 @@ class MouseTrigger(Trigger):
 
             rect = window_rect(self.cfg.window_title_re)
             if rect is None:
-                raise RuntimeError(f"Window {self.cfg.window_title_re!r} is not open")
+                raise NotPressed(f"Window {self.cfg.window_title_re!r} is not open")
             x, y = rect[0] + x, rect[1] + y
         old = self.mouse.position
         self.mouse.position = (x, y)
@@ -242,13 +259,14 @@ class TriggerWorker:
             try:
                 reason = self.guard(context) if self.guard else None
                 if reason:
-                    raise RuntimeError(f"cancelled: {reason}")
+                    raise NotPressed(f"cancelled: {reason}")
                 self.trigger.fire()
                 result["fired"] = True
             except Exception as exc:
                 log.error("Capture trigger (%s) failed: %s", self.trigger.name, exc)
                 result["fired"] = False
                 result["error"] = str(exc)
+                result["not_pressed"] = isinstance(exc, NotPressed)
             self.last_fire_time = time.monotonic()
             result["latency_ms"] = round((self.last_fire_time - detected_at) * 1000, 1)
             result["fire_ms"] = round((self.last_fire_time - started) * 1000, 1)
