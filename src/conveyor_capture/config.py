@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import re
 import typing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -121,11 +122,25 @@ class ReadableConfig:
     match_ratio: float = 0.95
     # Largest movement of the label between two frames (pixels) that still counts as steady.
     steady_px: float = 3.0
+    # ...and it must have been steady for this many frames in a row, because the photo is taken a
+    # moment after the click.
+    steady_frames: int = 3
+    # A barcode value is accepted only after this many identical reads.
+    confirm_reads: int = 3
+    # Alert the operator when a label could not be captured this long after its observe phase, then
+    # watch it afresh (light or focus may have changed). 0 = never.
+    max_wait_s: float = 15.0
+    # Once the live picture has shown no barcode for this long, forget the captured labels, so the
+    # next label counts as a new item even if its barcodes are identical. 0 = never.
+    rearm_gap_s: float = 2.0
 
 
 @dataclass
 class DetectionConfig:
     formats: list = field(default_factory=lambda: ["Code128", "Code39"])
+    # Optional format checks: {prefix: pattern}. A value that starts with the prefix but does not
+    # match the whole pattern is treated as unread, e.g. {"Q": "Q[0-9]+"}.
+    value_rules: dict = field(default_factory=dict)
     try_rotate: bool = True
     try_downscale: bool = True
     # Also look for light-on-dark barcodes (rare on labels; doubles decoding time).
@@ -268,6 +283,8 @@ class UiConfig:
     preview: bool = True
     preview_width: int = 960
     tray: bool = False
+    # Beep when a label was missed, timed out, or its photo may be bad.
+    alert_sound: bool = True
 
 
 @dataclass
@@ -349,6 +366,15 @@ def validate(cfg: Config) -> None:
     check(cfg.readable.observe_s >= 0, "readable.observe_s must be >= 0")
     check(0 < cfg.readable.match_ratio <= 1, "readable.match_ratio must be between 0 and 1")
     check(cfg.readable.steady_px > 0, "readable.steady_px must be > 0")
+    check(cfg.readable.steady_frames >= 1, "readable.steady_frames must be >= 1")
+    check(cfg.readable.confirm_reads >= 1, "readable.confirm_reads must be >= 1")
+    check(cfg.readable.max_wait_s >= 0, "readable.max_wait_s must be >= 0")
+    check(cfg.readable.rearm_gap_s >= 0, "readable.rearm_gap_s must be >= 0")
+    for prefix, pattern in cfg.detection.value_rules.items():
+        try:
+            re.compile(str(pattern))
+        except re.error as exc:
+            raise ConfigError(f"detection.value_rules: {prefix}: {pattern!r} is not a valid pattern ({exc})") from exc
     check(0 < cfg.source.screen.live_min_changed < 1, "source.screen.live_min_changed must be between 0 and 1")
     check(cfg.trigger.button_index is None or cfg.trigger.button_index >= 0, "trigger.button_index must be >= 0")
     for name in ("rect",):

@@ -293,7 +293,7 @@ def test_moving_label_is_not_captured_until_steady():
     tr = make(min_barcodes=4, stable_frames=1, observe_s=1.0)
     frames = ([(label(400, LABEL_A), 100)] * 15
               + [(label(400 + 10 * k, LABEL_A), 100) for k in range(10)]   # sliding: not steady
-              + [(label(500, LABEL_A), 100)] * 3)
+              + [(label(500, LABEL_A), 100)] * 5)
     trig = [(t, e) for t, e in feed_sharp(tr, frames) if e.kind == TRIGGER]
     assert len(trig) == 1 and trig[0][0] >= 25 / 15
 

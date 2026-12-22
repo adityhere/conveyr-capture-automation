@@ -14,7 +14,10 @@ def parse_value(value: str, identifiers: dict) -> tuple[str, str] | None:
                 best = (prefix, name)
     if best is None:
         return None
-    return best[1], value[len(best[0]):].strip()
+    data = value[len(best[0]):].strip()
+    if best[1] == "quantity" and not data.isdigit():
+        return None  # "QUALITY" is not a quantity
+    return best[1], data
 
 
 def parse_values(values: Iterable[str], identifiers: dict) -> dict:

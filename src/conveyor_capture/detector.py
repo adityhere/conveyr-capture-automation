@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from dataclasses import dataclass, replace
 from typing import Optional, Sequence
@@ -83,14 +84,31 @@ def clamp_rect(rect: Optional[Sequence[int]], shape: tuple) -> tuple:
     return (x0, y0, x1 - x0, y1 - y0)
 
 
+# Safe replacements for broad format names. zxing's "Code39" also accepts Code 32, an Italian
+# pharmacy code: a plain 6-character Code 39 barcode such as Q10000 was read as A739246080.
+# AllLinear also contains Code 32 and other rarely used types without a reliable check digit.
+_SAFE_FORMATS = {
+    "code39": ["Code39Std"],
+    "alllinear": ["Code128", "Code39Std", "Code93", "Codabar", "ITF", "EAN13", "EAN8", "UPCA", "UPCE", "DataBar"],
+}
+
+
+def parse_formats(names: Sequence[str]):
+    wanted = [f for name in names for f in _SAFE_FORMATS.get(str(name).lower(), [str(name)])]
+    return zxingcpp.barcode_formats_from_str(",".join(dict.fromkeys(wanted)))
+
+
 class BarcodeDetector:
     def __init__(self, cfg: DetectionConfig, deblur: Optional[DeblurConfig] = None,
                  direction: str = "left_to_right"):
         self.cfg = cfg
         try:
-            self.formats = zxingcpp.barcode_formats_from_str(",".join(cfg.formats))
+            self.formats = parse_formats(cfg.formats)
         except Exception as exc:  # zxing raises its own error type
             raise ValueError(f"Unknown barcode format in {cfg.formats}: {exc}") from exc
+        # Longest prefix first, so "1P" is checked before "1".
+        self._rules = [(str(p), re.compile(str(cfg.value_rules[p])))
+                       for p in sorted(cfg.value_rules, key=lambda p: -len(str(p)))]
         self.cv_detector = None
         if cfg.detect_undecoded:
             if hasattr(cv2, "barcode"):
@@ -163,7 +181,14 @@ class BarcodeDetector:
             found = self._straighten(found, gray, scale, x, y)
         if self.deblurrer is not None and any(d.text is None for d in found):
             found = self._rescue(found, gray, scale, x, y)
-        return found
+        return [d if self._valid(d.text) else replace(d, text=None, format="undecoded", via="") for d in found]
+
+    def _valid(self, text: Optional[str]) -> bool:
+        """detection.value_rules: does the value have the format its prefix promises?"""
+        for prefix, pattern in self._rules:
+            if text is not None and text.startswith(prefix):
+                return pattern.fullmatch(text) is not None
+        return True
 
     def _straighten(self, found: list, gray: np.ndarray, scale: float, ox: int, oy: int) -> list:
         """Turn each unread barcode upright and read it again. zxing only reads 1D barcodes within

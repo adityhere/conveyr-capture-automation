@@ -79,6 +79,11 @@ readable:
                                  # (most barcodes green, then sharpest); 0 = capture at once
   match_ratio: 0.95              # then capture when the live frame is this sharp vs the best
   steady_px: 3                   # ...and the label moves at most this much between frames
+  steady_frames: 3               # ...for this many frames in a row
+  confirm_reads: 3               # accept a barcode value only after this many identical reads
+  max_wait_s: 15                 # alert if not captured this long after observing; 0 = never
+  rearm_gap_s: 2.0               # after this long with no barcode in view, the next label is a new
+                                 # item even if its barcodes are identical; 0 = never
 
 # ---------------------------------------------------------------------------
 # Barcode detection
@@ -92,6 +97,7 @@ detection:
   try_invert: false              # light-on-dark barcodes too (rare; doubles decoding time)
   scale: 1.0                     # 1.5-2.0 helps small barcodes in a screen preview
   detect_undecoded: true         # still trigger on barcodes too blurred to decode
+  value_rules: {}                # optional format checks, e.g. {Q: "Q[0-9]+"}: other values = unread
   straighten: true               # turn tilted barcodes upright and read them (any angle)
   straighten_budget_ms: 60       # per frame
   group_gap_factor: 1.5          # barcodes closer than this x barcode height = one label
@@ -212,3 +218,4 @@ ui:
   preview: true                  # window with zone, line and detections (keys: q p a c)
   preview_width: 960
   tray: false                    # tray icon with pause / auto / test / open logs / quit
+  alert_sound: true              # beep when a label was missed or its photo may be bad

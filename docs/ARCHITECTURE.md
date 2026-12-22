@@ -47,6 +47,26 @@ A barcode counts towards the best frame only if it was read in at least a fifth 
 frames of the observe phase, and the single sharpest frame is ignored, so one misread or one freak
 frame cannot set a target the label never reaches again.
 
+**One identity per label.** A track is one label, not one place in the picture. When another label
+appears in the same place, the old track is closed and the new label gets its own id, so barcodes,
+best image and click result can never be mixed. The rule: a label's barcodes are those read in at
+least 2 frames and 20 % of them; frames that neither contain that set nor are contained in it are
+held back; once a foreign barcode was read in 5 of the held frames and one of the label's own in
+none, it is another label. Labels whose barcodes are all on the other label cannot be told apart
+this way: they need a moment with no barcode in view (`readable.rearm_gap_s`, 2 s), after which the
+next label always counts as a new item. The price: a reel hidden or lifted for that long and put
+back is captured again.
+
+**Nothing is missed silently.** `missed` (left or replaced before it was captured), `timeout` (in
+view but not captured `readable.max_wait_s` after observing; it is then watched afresh, so a lasting
+change of light or focus does not block it) and a doubtful `photo_check` are logged and shown as an
+alert with a beep. `photo_check` compares the picture from the decision until 0.4 s after the click:
+did the label move or blur? It cannot see the photo itself.
+
+**Barcode values.** A value counts after `readable.confirm_reads` (3) identical reads.
+`detection.value_rules` optionally checks formats. `Code39` and `AllLinear` never include Code 32:
+zxing reads a plain 6-character Code 39 barcode such as Q10000 as that Italian pharmacy code.
+
 **Tilted labels** (`detection.straighten`). zxing reads 1D barcodes only within about 10 degrees of
 horizontal or vertical. Barcodes that OpenCV locates but zxing has not read are turned upright
 using their corners and read again, so labels are read at any angle.

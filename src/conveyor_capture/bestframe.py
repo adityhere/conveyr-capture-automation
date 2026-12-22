@@ -89,6 +89,9 @@ class BestFrameKeeper:
                    max(g.box[2] for g in gs), max(g.box[3] for g in gs))
             dets = [d for g in gs for d in g.detections]
             decoded = sorted({d.text for d in dets if d.text})
+            usable = getattr(tracker, "frame_usable", None)
+            if usable is not None and not usable(tid, frozenset(decoded)):
+                continue  # may show another label
             inside = box[0] >= zx + 2 and box[1] >= zy + 2 and box[2] <= zx + zw - 2 and box[3] <= zy + zh - 2
             pos = tracker.axis_pos(((box[0] + box[2]) / 2, (box[1] + box[3]) / 2))
             sharp = label_sharpness(frame, box)

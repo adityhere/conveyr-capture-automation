@@ -12,7 +12,8 @@ import itertools
 import math
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Iterable, Optional, Sequence
+from statistics import median
+from typing import Optional, Sequence
 
 from conveyor_capture.config import DedupeConfig, DetectionConfig, ReadableConfig, ZoneConfig
 from conveyor_capture.detector import overlap_ratio
@@ -25,6 +26,10 @@ SUPPRESSED = "suppressed"    # would trigger, but a rule blocked it (see reason)
 LATE = "late"                # first seen well past the line: treated as already captured
 MANUAL = "manual"            # operator pressed the wireless button
 CLOSED = "closed"            # label left the view; final list of everything decoded
+# readable mode only:
+MISSED = "missed"            # label left (or was replaced) without being captured
+TIMEOUT = "timeout"          # label is in view but could not be captured in time
+PHOTO_CHECK = "photo_check"  # was the label still steady and sharp around the click?
 
 # How far (fraction of the zone length) a label may appear to move backwards between frames.
 BACKWARD_TOLERANCE = 0.06
@@ -39,6 +44,15 @@ JOIN_GAP_FACTOR = 3.5
 # A label overlapping a captured label's stretch of belt by this much (of the shorter span)
 # is the same carton and is not captured again.
 SAME_STRETCH_OVERLAP = 0.3
+# readable mode, another label in the same place: a barcode the label does not have must be read in
+# this many frames in which at least one of the label's own barcodes never appears.
+SPLIT_FRAMES = 5
+# A label's barcodes are those read in at least 2 frames and this fraction of them.
+IDENTITY_FRACTION = 0.2
+# Photo check: look at the label from the decision until this long after the click.
+PHOTO_CHECK_S = 0.4
+# A label that left uncaptured is reported after this long, unless it is picked up again.
+MISSED_AFTER_S = 2.0
 # Observe phase: a barcode must be read in this fraction of the all-green frames to count.
 CONFIRM_FRACTION = 0.2
 # A track not seen this frame whose predicted position is past this point has left the view.
@@ -66,12 +80,26 @@ class Track:
     ready_streak: int = 0
     # readable mode: readable, but waiting for the cooldown after the previous capture.
     waiting: bool = False
+    # readable mode: how often each barcode was read, in how many frames, and the frames held back
+    # because they may show another label in this place.
+    counts: Counter = field(default_factory=Counter)
+    value_frames: int = 0
+    held: list = field(default_factory=list)
+    still: int = 0  # frames in a row without movement
+    centers: dict = field(default_factory=dict)  # barcode -> centre in the last frame
+    watch_ref: Optional[float] = None  # start of the current wait, for the time limit
+    alerted: bool = False
+    # Around the click: (time, distance moved since the decision, sharpness relative to it).
+    at_click: Optional[tuple] = None
+    around_click: list = field(default_factory=list)
+    pressed_at: Optional[float] = None
+    photo_checked: bool = False
     # readable mode: barcodes of the label this track captured (or was found to duplicate).
     record: Optional[frozenset] = None
     # readable mode, observe-then-match: label sharpness and movement in the current frame,
     # the best frame seen during the observe phase, and a status text for the preview.
     sharp: float = 0.0
-    motion: float = 0.0
+    motion: Optional[float] = None
     observe_start: Optional[float] = None
     best_green: int = 0
     best_sharp: float = 0.0
@@ -88,6 +116,10 @@ class Track:
         self.observe_start, self.best_green, self.best_sharp, self.phase = None, 0, 0.0, ""
         self.observed, self.confirmed = [], None
         self.failed_clicks, self.retry_at = 0, 0.0
+
+    def identity(self) -> frozenset:
+        need = max(2, IDENTITY_FRACTION * self.value_frames)
+        return frozenset(v for v, c in self.counts.items() if c >= need)
 
     def predicted_pos(self, t: float) -> float:
         return self.pos + (self.vel or 0.0) * max(0.0, t - self.last_seen)
@@ -130,6 +162,10 @@ class Tracker:
         self._ids = itertools.count(1)
         self._last_fire: Optional[float] = None
         self._previous_fire: Optional[float] = None
+        self._last_fire_id: Optional[int] = None
+        self._empty_since: Optional[float] = None
+        # Labels that left uncaptured, reported unless the same label is picked up again.
+        self._maybe_missed: list[Event] = []
         self._recent_unique: list[tuple] = []  # (time, set of unique values)
         # Group index -> track id for the last update (used to score frames per label).
         self.assignments: dict = {}
@@ -228,7 +264,7 @@ class Tracker:
         return out
 
     def update(self, groups: Sequence[LabelGroup], t: float, can_trigger: bool = True,
-               sharpness_fn=None) -> list[Event]:
+               sharpness_fn=None, why_not: str = "no live picture") -> list[Event]:
         """can_trigger=False: follow labels but decide nothing (e.g. the picture is not live).
         sharpness_fn(box) -> float: label sharpness in this frame (readable mode)."""
         events: list[Event] = []
@@ -239,6 +275,9 @@ class Tracker:
         matched_tracks = set(matched.values())
         used_tracks = set()
         self.assignments = {}
+        readable_mode = self.zone.trigger_mode == "readable"
+        if readable_mode:
+            self._forget_after_gap(groups, t, can_trigger)
         for gi, group in enumerate(groups):
             ti = matched.get(gi)
             if ti is None:
@@ -247,15 +286,17 @@ class Tracker:
                 host = next((i for i in matched_tracks
                              if overlap_ratio(group.box, prev_boxes[i]) > 0.3), None)
                 if host is not None:
-                    self.tracks[host].values |= group.values
+                    if not readable_mode:
+                        self.tracks[host].values |= group.values
                     self.assignments[gi] = self.tracks[host].id
                     continue
                 pos = self.axis_pos(group.center)
                 track = Track(next(self._ids), group.box, group.center, pos, pos, t, t)
                 self.tracks.append(track)
+                ti = len(self.tracks) - 1
             else:
                 track = self.tracks[ti]
-                track.motion = math.dist(group.center, track.center)
+                track.motion = self._movement(track, group) if readable_mode else None
                 new_pos = self.axis_pos(group.center)
                 dt = t - track.last_seen
                 if dt > 1e-6:
@@ -265,28 +306,38 @@ class Tracker:
                 track.pos = new_pos
                 track.last_seen = t
                 track.frames += 1
-            used_tracks.add(track.id)
-            self.assignments[gi] = track.id
-            if self.zone.trigger_mode == "readable" and track.record is not None and group.values:
-                # A captured label: learn barcodes read later (e.g. the square code), but only from
-                # frames that are mostly this label, never from the next sticker shown in its place.
-                if 2 * len(group.values & track.record) > len(group.values):
-                    track.values |= group.values
+            if readable_mode:
+                if self._shows_other_label(track, group):
+                    # A new label gets a new identity, although it is in the same place. Barcodes,
+                    # best image and click results of the two can then never be mixed.
+                    events += self._close(track, t)
+                    track = self._successor(track, group, t)
+                    self.tracks[ti] = track
+                if track.motion is not None:
+                    track.still = track.still + 1 if track.motion <= self.readable.steady_px else 0
+                track.centers.update({d.text: d.center for d in group.detections if d.text})
             else:
                 track.values |= group.values
+            used_tracks.add(track.id)
+            self.assignments[gi] = track.id
             track.max_barcodes = max(track.max_barcodes, len(group.detections))
             track.max_undecoded = max(track.max_undecoded, group.n_undecoded)
-            if sharpness_fn is not None and self.zone.trigger_mode == "readable":
+            if sharpness_fn is not None and readable_mode:
                 track.sharp = float(sharpness_fn(group.box))
             if not can_trigger:
                 track.ready_streak = 0
-                track.phase = "no live picture"
+                track.phase = why_not
+                track.watch_ref = t
                 continue
             ev = self._check_trigger(track, t, group)
             if ev:
                 events.append(ev)
-            if track.record is not None and self.zone.trigger_mode == "readable":
-                self._refresh_recent(track, group.values, t)
+            if readable_mode:
+                if track.record is not None:
+                    self._refresh_recent(track, t)
+                late = self._photo_check(track, t) or self._check_time_limit(track, t)
+                if late:
+                    events.append(late)
 
         self._merge_duplicates(used_tracks, t)
 
@@ -296,21 +347,147 @@ class Tracker:
                 t - track.last_seen > self.det.track_timeout
                 or (track.vel and track.predicted_pos(t) > EXIT_POS))  # has left the view
             if gone:
-                if track.state in ("triggered", "manual", "suppressed", "late"):
-                    # Values decoded after the capture still identify this carton.
-                    self._remember_unique(track, t)
-                if track.state == "triggered":
-                    # readable mode: remember every barcode read while the label was in view.
-                    self._recent_labels = [(ts, frozenset(track.values) | vals, tid) if tid == track.id
-                                           else (ts, vals, tid) for ts, vals, tid in self._recent_labels]
-                events.append(self._event(CLOSED, track, t, reason=track.state))
+                events += self._close(track, t)
             else:
                 alive.append(track)
         self.tracks = alive
         cutoff = t - self.dedupe.window_s
         self._recent_unique = [(ts, vals) for ts, vals in self._recent_unique if ts >= cutoff]
         self._recent_labels = [r for r in self._recent_labels if r[0] >= cutoff]
-        return events
+        return events + self._report_missed(t)
+
+    def _close(self, track: Track, t: float) -> list[Event]:
+        """The label left the view or was replaced by another one."""
+        events = []
+        if track.state in ("triggered", "manual", "suppressed", "late"):
+            # Values decoded after the capture still identify this carton.
+            self._remember_unique(track, t)
+        if self.zone.trigger_mode == "readable":
+            check = self._photo_check(track, t, leaving=True)
+            if check:
+                events.append(check)
+            if track.state == "tracking" and track.identity():
+                self._maybe_missed.append(self._event(MISSED, track, t, reason=(
+                    f"left before it was captured ({track.phase or 'not all green'})")))
+        return [*events, self._event(CLOSED, track, t, reason=track.state)]
+
+    def _report_missed(self, t: float, final: bool = False) -> list[Event]:
+        """Labels that really were missed: not picked up again as another track (a hand covered it
+        for a moment) and not a repeat of a captured label."""
+        out, keep = [], []
+        for ev in self._maybe_missed:
+            values = frozenset(ev.values)
+            if any(self._same_label(values, frozenset(tr.values)) for tr in self.tracks) or any(
+                    self._same_label(values, seen) for _, seen, _ in self._recent_labels):
+                continue
+            (out if final or t - ev.time >= MISSED_AFTER_S else keep).append(ev)
+        self._maybe_missed = keep
+        return out
+
+    def _forget_after_gap(self, groups: Sequence[LabelGroup], t: float, live: bool) -> None:
+        """An empty place means the next label is another item, even with identical barcodes. Only a
+        live picture counts: a closed camera window is not an empty place."""
+        if groups or not live:
+            self._empty_since = None
+        elif self._empty_since is None:
+            self._empty_since = t
+        elif 0 < self.readable.rearm_gap_s <= t - self._empty_since:
+            self._recent_labels = []
+
+    @staticmethod
+    def _movement(track: Track, group: LabelGroup) -> Optional[float]:
+        """Pixels the label moved, None if unknown. Measured on each barcode against where it was
+        last seen: the label's outline also jumps when a barcode is missed in one frame."""
+        moved = [math.dist(d.center, track.centers[d.text]) for d in group.detections
+                 if d.text and d.text in track.centers]
+        return median(moved) if moved else None
+
+    def _shows_other_label(self, track: Track, group: LabelGroup) -> bool:
+        """Count this frame's barcodes for the label, or hold the frame back if it seems to show
+        another one. True once it is certain that another label is in this place."""
+        values = group.values
+        if not values:
+            return False
+        own = track.identity()
+        if not own or values <= own or values >= own:
+            track.held = []
+            track.counts.update(values)
+            track.value_frames += 1
+            track.values = set(track.identity() or track.counts)
+            return False
+        track.held = [*track.held[-59:], values]
+        seen = Counter(v for frame in track.held for v in frame)
+        return any(c >= SPLIT_FRAMES and v not in own for v, c in seen.items()) and any(
+            v not in seen for v in own)
+
+    def _successor(self, old: Track, group: LabelGroup, t: float) -> Track:
+        pos = self.axis_pos(group.center)
+        new = Track(next(self._ids), group.box, group.center, pos, pos, t, t, frames=len(old.held))
+        for values in old.held:
+            new.counts.update(values)
+        new.value_frames = len(old.held)
+        new.values = set(new.identity() or new.counts)
+        return new
+
+    def frame_usable(self, track_id: int, values: frozenset) -> bool:
+        """May this frame serve as the label's image? Not while it may show another label, nor if
+        it holds a barcode that was read only once."""
+        if self.zone.trigger_mode != "readable":
+            return True
+        track = next((tr for tr in self.tracks if tr.id == track_id), None)
+        return track is not None and not track.held and all(track.counts[v] >= 2 for v in values)
+
+    def _check_time_limit(self, track: Track, t: float) -> Optional[Event]:
+        """Tell the operator (once) that a label in view is not being captured, and watch it afresh:
+        if light or focus changed for good, the old best frame can never be matched again."""
+        limit = self.readable.max_wait_s
+        if limit <= 0 or track.state != "tracking" or track.waiting or t < track.retry_at:
+            track.watch_ref = t
+            return None
+        if track.watch_ref is None:
+            track.watch_ref = t
+        if t - track.watch_ref < self.readable.observe_s + limit:
+            return None
+        why = track.phase or "not all barcodes readable"
+        track.reset_observe()
+        track.watch_ref = t
+        if track.alerted:
+            return None
+        track.alerted = True
+        return self._event(TIMEOUT, track, t, reason=f"in view but not captured: {why}")
+
+    def click_done(self, track_id: int, pressed_at: float) -> None:
+        """The button was pressed at this time: check the picture around the click."""
+        track = next((tr for tr in self.tracks if tr.id == track_id), None)
+        if track is not None:
+            track.pressed_at = pressed_at
+
+    def _photo_check(self, track: Track, t: float, leaving: bool = False) -> Optional[Event]:
+        """The application takes its photo shortly after the click. Did the label move or blur?"""
+        if track.at_click is None or track.photo_checked:
+            return None
+        t0, centers, sharp = track.at_click
+        if not leaving and t > t0:
+            moved = [math.dist(c, centers[v]) for v, c in track.centers.items() if v in centers]
+            if moved and not track.held:
+                track.around_click.append((t, median(moved), track.sharp / sharp if sharp > 0 else 1.0))
+        if track.pressed_at is None or not (leaving or t >= track.pressed_at + PHOTO_CHECK_S):
+            if t - t0 > 5.0:
+                track.photo_checked = True  # no result of the click arrived
+            return None
+        track.photo_checked = True
+        seen = [f for f in track.around_click if f[0] <= track.pressed_at + PHOTO_CHECK_S]
+        if not seen:
+            return self._event(PHOTO_CHECK, track, t, reason="unknown: label not visible after the click")
+        far, sharpness = max(f[1] for f in seen), median(f[2] for f in seen)
+        problems = []
+        if far > 4 * self.readable.steady_px:
+            problems.append(f"label moved {far:.0f} px")
+        if sharpness < 0.7:
+            problems.append(f"only {100 * sharpness:.0f}% as sharp")
+        return self._event(PHOTO_CHECK, track, t, reason=(
+            "check photo: " + ", ".join(problems) if problems else
+            f"ok: moved {far:.0f} px, {100 * sharpness:.0f}% as sharp"))
 
     def _merge_duplicates(self, updated: set, t: float) -> None:
         """One label sometimes splits into two tracks (e.g. its middle barcodes were missed in a
@@ -356,6 +533,8 @@ class Tracker:
     @staticmethod
     def _absorb(keep: Track, drop: Track) -> None:
         keep.values |= drop.values
+        keep.counts.update(drop.counts)
+        keep.value_frames = max(keep.value_frames, drop.value_frames)
         keep.frames = max(keep.frames, drop.frames)
         keep.first_pos = min(keep.first_pos, drop.first_pos)
         keep.first_seen = min(keep.first_seen, drop.first_seen)
@@ -378,13 +557,16 @@ class Tracker:
         track.state = "manual"
         track.trigger_time = t
         self._register_fire(track, t)
+        if self.zone.trigger_mode == "readable":
+            track.record = frozenset(track.values)
+            self._recent_labels.append((t, track.record, track.id))
         return self._event(MANUAL, track, t, reason="credited to label in view")
 
     def flush(self, t: float) -> list[Event]:
         """Close every open track (on shutdown)."""
-        events = [self._event(CLOSED, tr, t, reason=tr.state) for tr in self.tracks]
+        events = [ev for tr in self.tracks for ev in self._close(tr, t)]
         self.tracks = []
-        return events
+        return events + self._report_missed(t, final=True)
 
     # --- internals ----------------------------------------------------------
     def _shift(self, center: tuple, d_pos: float) -> tuple:
@@ -459,13 +641,11 @@ class Tracker:
         readable = self._label_readable(track, group)
         current = frozenset(d.text for d in group.detections if d.text) if group is not None else frozenset()
         if track.record is not None:
-            if not (readable and not self._same_label(current, track.record)):
-                return None  # still the label already handled
-            # Another label in the same place (second sticker, next reel): start over with it.
-            track.state, track.record = "tracking", None
-            track.values = set(current)
+            return None  # this label is handled; another label in its place gets its own track
+        if track.held:
             track.ready_streak = 0
-            track.reset_observe()
+            track.phase = "label changing"
+            return None
         track.ready_streak = track.ready_streak + 1 if readable else 0
         if track.ready_streak < self.readable.stable_frames:
             track.waiting = False
@@ -486,8 +666,9 @@ class Tracker:
             track.waiting = True
             return None
         track.waiting = False
-        # After an observe phase only barcodes confirmed by it count, not a one-off misread.
-        values = track.confirmed if track.confirmed else frozenset(track.values) | current
+        # Only confirmed barcodes count, never a one-off misread.
+        values = (track.confirmed or frozenset()) | frozenset(
+            v for v in current | frozenset(track.values) if track.counts[v] >= self.readable.confirm_reads)
         track.values = set(values)
         for _, seen, tid in self._recent_labels:
             if self._same_label(values, seen):
@@ -496,6 +677,8 @@ class Tracker:
         track.state, track.record = "triggered", values
         track.trigger_time = t
         track.phase = ""
+        track.at_click, track.around_click = (t, dict(track.centers), track.sharp), []
+        track.pressed_at, track.photo_checked = None, False
         self._register_fire(track, t)
         self._recent_labels.append((t, values, track.id))
         return self._event(TRIGGER, track, t, reason=match_note)
@@ -507,7 +690,7 @@ class Tracker:
         ignored: one misread or one freak frame would set a target the label never reaches again."""
         n = len(track.observed)
         seen = Counter(v for values, _ in track.observed for v in values)
-        need = max(2, math.ceil(CONFIRM_FRACTION * n)) if n > 2 else 1
+        need = max(self.readable.confirm_reads, math.ceil(CONFIRM_FRACTION * n))
         track.confirmed = frozenset(v for v, c in seen.items() if c >= need)
         track.best_green = max((len(v & track.confirmed) for v, _ in track.observed), default=0)
         sharp = sorted((s for v, s in track.observed
@@ -519,6 +702,10 @@ class Tracker:
         """Observe phase, then wait for a frame as good as the best one. Returns the reason text
         when this frame should be captured, None otherwise (track.phase says why)."""
         r = self.readable
+        if any(track.counts[v] < r.confirm_reads for v in current):
+            track.phase = "confirming barcodes"
+            if r.observe_s <= 0:
+                return None
         if r.observe_s <= 0:
             return f"all barcodes read for {track.ready_streak} frames"
         if track.observe_start is None:
@@ -530,6 +717,8 @@ class Tracker:
             return None
         if track.confirmed is None:
             self._learn_best(track)
+        if any(track.counts[v] < r.confirm_reads for v in current):
+            return None  # a barcode not yet read often enough: may be a misread
         n_green = len(current & track.confirmed)
         pct = 100.0 * track.sharp / track.best_sharp if track.best_sharp > 0 else 100.0
         if n_green < track.best_green:
@@ -538,23 +727,22 @@ class Tracker:
         if pct < 100.0 * r.match_ratio:
             track.phase = f"waiting for best: {pct:.0f}% sharp (need {100 * r.match_ratio:.0f}%)"
             return None
-        if track.motion > r.steady_px:
+        if track.still < r.steady_frames:
             track.phase = "hold still"
             return None
         track.phase = "matches best"
         return (f"matches best frame of the {r.observe_s:g} s observe phase: {n_green} barcodes, "
                 f"{pct:.0f}% as sharp, after {elapsed:.1f} s")
 
-    def _refresh_recent(self, track: Track, seen_now: Iterable[str], t: float) -> None:
+    def _refresh_recent(self, track: Track, t: float) -> None:
         """readable mode: a handled label is still in view. Restart its duplicate memory, so
         dedupe.window_s counts from when it was last seen, however long it stays; and add barcodes
         read after the capture, so its duplicate tracks are recognised."""
-        seen_now = frozenset(seen_now)
-        if seen_now and 2 * len(seen_now & track.record) <= len(seen_now):
-            return  # mostly another label's barcodes
+        if track.held:
+            return  # may be another label
         old = track.record
         if track.state == "triggered":
-            track.record = frozenset(track.values)
+            track.record = track.record | track.identity()
         self._recent_labels = [
             (t, vals | track.record, tid) if tid == track.id or vals == old else (ts, vals, tid)
             for ts, vals, tid in self._recent_labels]
@@ -565,14 +753,18 @@ class Tracker:
         is then captured normally when it is shown again)."""
         if self.zone.trigger_mode != "readable":
             return False
-        known = any(tid == track_id for _, _, tid in self._recent_labels)
+        known = next((sorted(vals) for _, vals, tid in self._recent_labels if tid == track_id), [])
         self._recent_labels = [r for r in self._recent_labels if r[2] != track_id]
-        if known:
+        if known and self._last_fire_id == track_id:
             self._last_fire = self._previous_fire
         track = next((tr for tr in self.tracks if tr.id == track_id and tr.state == "triggered"), None)
         if track is None:
+            if known:
+                self._maybe_missed.append(Event(MISSED, t, track_id, known,
+                                                reason="click failed and the label has left"))
             return False
         track.state, track.record, track.trigger_time = "tracking", None, None
+        track.at_click = None
         track.failed_clicks += 1
         track.retry_at = t + min(10.0, 2.0 ** (track.failed_clicks - 1))
         return True
@@ -641,7 +833,7 @@ class Tracker:
         return None
 
     def _register_fire(self, track: Track, t: float) -> None:
-        self._previous_fire, self._last_fire = self._last_fire, t
+        self._previous_fire, self._last_fire, self._last_fire_id = self._last_fire, t, track.id
         self._remember_unique(track, t)
 
     def _remember_unique(self, track: Track, t: float) -> None:

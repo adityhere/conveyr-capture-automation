@@ -85,14 +85,17 @@ class Pipeline:
         gray = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
         return float(cv2.Laplacian(cv2.GaussianBlur(gray, (3, 3), 0), cv2.CV_64F).var())
 
-    def process(self, frame: np.ndarray, t: float) -> FrameResult:
+    def process(self, frame: np.ndarray, t: float, paused: bool = False) -> FrameResult:
+        """paused (readable mode): decide nothing, so a label in view is still captured on resume."""
+        paused = paused and self.cfg.zone.trigger_mode == "readable"
         started = time.perf_counter()
         self._ensure_tracker(frame)
         live = self._check_live(frame, t)
         self.live = live
         dets = self.detector.detect(frame, self.tracker.zone_rect)
         groups = group_detections(dets, self.cfg.detection.group_gap_factor)
-        events = self.tracker.update(groups, t, can_trigger=live,
+        events = self.tracker.update(groups, t, can_trigger=live and not paused,
+                                     why_not="paused" if paused else "no live picture",
                                      sharpness_fn=lambda box: self._sharpness(frame, box))
         groups = self.tracker.last_groups  # split labels joined; assignments refer to this list
         if self.best is not None:
@@ -128,7 +131,9 @@ def draw_overlay(frame: np.ndarray, pipeline: Pipeline, result: Optional[FrameRe
                         f"/{tr.readable.stable_frames}"
                 if track.phase:
                     label = f"#{track.id} {track.phase}"
-                if track.waiting:
+                if track.held:
+                    label = f"#{track.id} label changing"
+                elif track.waiting:
                     label = f"#{track.id} waiting (cooldown)"
             cv2.putText(img, label, (x0, max(15, y0 - 12)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
     if result is not None:

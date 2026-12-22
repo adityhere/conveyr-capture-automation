@@ -22,12 +22,14 @@ from conveyor_capture.keyspec import matches, parse_key_spec
 from conveyor_capture.parsing import parse_values
 from conveyor_capture.pipeline import FrameResult, Pipeline, draw_overlay
 from conveyor_capture.sources import FrameSource, SourceFinished, build_source
-from conveyor_capture.tracker import CLOSED, LATE, MANUAL, SUPPRESSED, TRIGGER, Event
+from conveyor_capture.tracker import (CLOSED, LATE, MANUAL, MISSED, PHOTO_CHECK, SUPPRESSED, TIMEOUT,
+                                      TRIGGER, Event)
 from conveyor_capture.triggers import Trigger, TriggerWorker, UiaTrigger, build_trigger
 
 log = logging.getLogger(__name__)
 
 PREVIEW_WINDOW = "Conveyor Capture"
+ALERT_S = 8.0  # how long an alert stays on screen
 
 
 class App:
@@ -45,8 +47,9 @@ class App:
         self.paused = False
         self._stop = threading.Event()
         self._manual_q: queue.Queue = queue.Queue()
-        # Track ids whose click failed before the button was pressed (from the click thread).
-        self._failed_q: queue.Queue = queue.Queue()
+        # (track id, time pressed or None if certainly not pressed), from the click thread.
+        self._click_q: queue.Queue = queue.Queue()
+        self._alert_text, self._alert_until = "", 0.0
         self._click_error = ""
         self._trigger = trigger
         self.worker: Optional[TriggerWorker] = None
@@ -60,7 +63,7 @@ class App:
         self.proc_ms = 0.0
         self.last_values: list = []
         self.counts = {"triggered": 0, "fired": 0, "failed": 0, "suppressed": 0, "late": 0, "manual": 0,
-                       "best_images": 0, "delivered": 0}
+                       "best_images": 0, "delivered": 0, "missed": 0, "timeout": 0, "photo_warnings": 0}
         # Health check: were barcodes readable on the last captured labels?
         self._readable: deque = deque(maxlen=10)
         self.unreadable_warning = False
@@ -93,26 +96,51 @@ class App:
         track = next((tr for tr in list(tracker.tracks) if tr.id == context["track_id"]), None) if tracker else None
         if track is None or self._last_frame_t - track.last_seen > 0.5:
             return "label no longer in view"
+        if track.held:
+            return "the label is being changed"
         return None
 
     def _on_fire_result(self, record: dict) -> None:
         if record.get("fired"):
             self.counts["fired"] += 1
             self._click_error = ""
+            if record.get("track_id") is not None:
+                self._click_q.put((record["track_id"], self.worker.last_fire_time))
         else:
             self.counts["failed"] += 1
             self._click_error = str(record.get("error", ""))
-            if record.get("not_pressed") and record.get("track_id") is not None:
-                self._failed_q.put(record["track_id"])
+            if record.get("not_pressed"):
+                if record.get("track_id") is not None:
+                    self._click_q.put((record["track_id"], None))
+            else:
+                self._alert("Click failed: check whether a photo was taken")
         self.logger.write(record)
 
-    def _drain_failed_clicks(self, t: float) -> None:
+    def _alert(self, text: str) -> None:
+        """Tell the operator: red bar in the preview, tray message and a beep."""
+        log.warning("ALERT: %s", text)
+        self._alert_text, self._alert_until = text, time.monotonic() + ALERT_S
+        if self._tray:
+            try:
+                self._tray.notify(text, "Conveyor Capture")
+            except Exception as exc:
+                log.debug("Tray message failed: %s", exc)
+        if self.cfg.ui.alert_sound and sys.platform == "win32":
+            import winsound
+
+            winsound.MessageBeep(winsound.MB_ICONHAND)  # returns at once
+
+    def _drain_click_results(self, t: float) -> None:
         while True:
             try:
-                track_id = self._failed_q.get_nowait()
+                track_id, pressed_at = self._click_q.get_nowait()
             except queue.Empty:
                 return
-            if self.pipeline.tracker and self.pipeline.tracker.click_failed(track_id, t):
+            if self.pipeline.tracker and pressed_at is not None:
+                # Frame times of a video or test source do not follow the clock.
+                realtime = self.cfg.source.type in ("camera", "screen")
+                self.pipeline.tracker.click_done(track_id, pressed_at if realtime else t)
+            elif self.pipeline.tracker and self.pipeline.tracker.click_failed(track_id, t):
                 log.info("Label #%s was not captured; trying again shortly", track_id)
 
     def _check_readability(self, readable: bool) -> None:
@@ -137,6 +165,9 @@ class App:
         if self.pipeline.best is None:
             return
         cand = self.pipeline.best.pop(ev.track_id)
+        if cand is not None and self.cfg.zone.trigger_mode == "readable" and set(cand.values) - set(ev.values):
+            log.warning("Best image of label #%s not used: it shows other barcodes", ev.track_id)
+            return
         if cand is None or self.best_writer is None or ev.reason not in ("triggered", "manual"):
             return
         deliver = self.mode == "auto" and not self.paused
@@ -229,6 +260,15 @@ class App:
             self.counts["suppressed"] += 1
         elif ev.kind == LATE:
             self.counts["late"] += 1
+        elif ev.kind == MISSED:
+            self.counts["missed"] += 1
+            self._alert(f"MISSED LABEL {', '.join(ev.values)[:50]}: show it again")
+        elif ev.kind == TIMEOUT:
+            self.counts["timeout"] += 1
+            self._alert(f"LABEL NOT CAPTURED ({ev.reason.partition(': ')[2]}): move it or click by hand")
+        elif ev.kind == PHOTO_CHECK and ev.reason.startswith("check photo"):
+            self.counts["photo_warnings"] += 1
+            self._alert(ev.reason.capitalize())
         elif ev.kind == MANUAL:
             self.counts["manual"] += 1
             rec["snapshot"] = self.logger.save_snapshot(frame, ev.box, "manual")
@@ -286,8 +326,9 @@ class App:
         return width
 
     def _show_preview(self, frame, result: Optional[FrameResult]) -> None:
-        color = (0, 0, 255) if self.paused else ((0, 200, 0) if self.mode == "auto" else (0, 220, 255))
-        img = draw_overlay(frame, self.pipeline, result, self.status_text(), color)
+        alert = time.monotonic() < self._alert_until
+        color = (0, 0, 255) if self.paused or alert else ((0, 200, 0) if self.mode == "auto" else (0, 220, 255))
+        img = draw_overlay(frame, self.pipeline, result, self._alert_text if alert else self.status_text(), color)
         if not getattr(self, "_preview_w", None):
             cv2.namedWindow(PREVIEW_WINDOW, cv2.WINDOW_AUTOSIZE)
             self._preview_w = self._place_preview(frame.shape)
@@ -371,8 +412,8 @@ class App:
                 frame, t = item
                 last_t = t
                 self._last_frame_t = t
-                self._drain_failed_clicks(t)
-                result = self.pipeline.process(frame, t)
+                self._drain_click_results(t)
+                result = self.pipeline.process(frame, t, self.paused)
                 self.proc_ms = result.process_ms if not self.proc_ms else 0.9 * self.proc_ms + 0.1 * result.process_ms
                 for ev in result.events:
                     self._handle_event(ev, frame)
