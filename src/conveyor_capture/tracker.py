@@ -89,6 +89,7 @@ class Track:
     centers: dict = field(default_factory=dict)  # barcode -> centre in the last frame
     watch_ref: Optional[float] = None  # start of the current wait, for the time limit
     alerted: bool = False
+    force_from: Optional[float] = None  # force_capture: when the observe time started
     # Around the click: (time, distance moved since the decision, sharpness relative to it).
     at_click: Optional[tuple] = None
     around_click: list = field(default_factory=list)
@@ -299,7 +300,7 @@ class Tracker:
                 track.motion = self._movement(track, group) if readable_mode else None
                 new_pos = self.axis_pos(group.center)
                 dt = t - track.last_seen
-                if dt > 1e-6:
+                if dt > 1e-6 and not readable_mode:  # labels placed by hand have no belt speed
                     inst = max(0.0, (new_pos - track.pos) / dt)
                     track.vel = inst if track.vel is None else 0.5 * track.vel + 0.5 * inst
                 track.box, track.center = group.box, group.center
@@ -328,6 +329,7 @@ class Tracker:
                 track.ready_streak = 0
                 track.phase = why_not
                 track.watch_ref = t
+                track.force_from = None
                 continue
             ev = self._check_trigger(track, t, group)
             if ev:
@@ -342,9 +344,14 @@ class Tracker:
         self._merge_duplicates(used_tracks, t)
 
         alive = []
+        timeout = self.det.track_timeout
+        if readable_mode and self.readable.force_capture:
+            # A label that is hard to read comes and goes: it is gone only after a longer time, or
+            # its observe time would start again and again, or it would be captured twice.
+            timeout = max(timeout, self.readable.rearm_gap_s)
         for track in self.tracks:
             gone = track.id not in used_tracks and (
-                t - track.last_seen > self.det.track_timeout
+                t - track.last_seen > timeout
                 or (track.vel and track.predicted_pos(t) > EXIT_POS))  # has left the view
             if gone:
                 events += self._close(track, t)
@@ -543,6 +550,8 @@ class Tracker:
         keep.last_seen = max(keep.last_seen, drop.last_seen)
         keep.max_barcodes = max(keep.max_barcodes, drop.max_barcodes)
         keep.max_undecoded = max(keep.max_undecoded, drop.max_undecoded)
+        if drop.force_from is not None:
+            keep.force_from = min(drop.force_from, keep.force_from or drop.force_from)
         if keep.vel is None:
             keep.vel = drop.vel
 
@@ -583,7 +592,8 @@ class Tracker:
             for ti, tr in enumerate(self.tracks):
                 # Labels on a belt only move forward. Rejecting backward jumps stops a stalled
                 # track from latching onto the next carton entering the view.
-                if self.axis_pos(g.center) < tr.pos - BACKWARD_TOLERANCE:
+                if (self.zone.trigger_mode != "readable"
+                        and self.axis_pos(g.center) < tr.pos - BACKWARD_TOLERANCE):
                     continue
                 # Compare with where the label should be by now, not where it was last seen:
                 # a track that lost its label must not pick up the next carton's label.
@@ -647,6 +657,8 @@ class Tracker:
             track.phase = "label changing"
             return None
         track.ready_streak = track.ready_streak + 1 if readable else 0
+        if self.readable.force_capture:
+            return self._force(track, t, group)
         if track.ready_streak < self.readable.stable_frames:
             track.waiting = False
             if track.observe_start is not None:
@@ -674,6 +686,9 @@ class Tracker:
             if self._same_label(values, seen):
                 track.state, track.record = "suppressed", seen
                 return self._event(SUPPRESSED, track, t, reason=f"same label as #{tid} (same barcodes)")
+        return self._capture(track, values, t, match_note)
+
+    def _capture(self, track: Track, values: frozenset, t: float, reason: str) -> Event:
         track.state, track.record = "triggered", values
         track.trigger_time = t
         track.phase = ""
@@ -681,7 +696,29 @@ class Tracker:
         track.pressed_at, track.photo_checked = None, False
         self._register_fire(track, t)
         self._recent_labels.append((t, values, track.id))
-        return self._event(TRIGGER, track, t, reason=match_note)
+        return self._event(TRIGGER, track, t, reason=reason)
+
+    def _force(self, track: Track, t: float, group: LabelGroup) -> Optional[Event]:
+        """force_capture: click once observe_s after the label was first seen, whatever its quality
+        and even if it was captured before. Only the cooldown and the retry pause still apply."""
+        r = self.readable
+        if track.force_from is None:
+            track.force_from = t
+        elapsed = t - track.force_from
+        if elapsed < r.observe_s:
+            track.phase = f"observing {elapsed:.1f}/{r.observe_s:g} s"
+            return None
+        if t < track.retry_at:
+            track.phase = f"click failed, retrying in {track.retry_at - t:.0f} s"
+            return None
+        wait = max(r.cooldown_s, self.dedupe.min_interval_ms / 1000.0)
+        track.waiting = self._last_fire is not None and t - self._last_fire < wait
+        if track.waiting:
+            return None
+        read = sum(1 for d in group.detections if d.text)
+        track.values = set(v for v in track.values if track.counts[v] >= r.confirm_reads)
+        return self._capture(track, frozenset(track.values), t, (
+            f"forced after {r.observe_s:g} s: {read} of {len(group.detections)} barcodes read"))
 
     def _learn_best(self, track: Track) -> None:
         """End of the observe phase: what does this label look like at its best?

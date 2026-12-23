@@ -55,7 +55,7 @@ def label(values, x=400):
 
 
 def make(**readable):
-    readable = {"min_barcodes": 1, "stable_frames": 1, **readable}
+    readable = {"min_barcodes": 1, "stable_frames": 1, "force_capture": False, **readable}
     return Tracker(ZoneConfig(trigger_mode="readable"), DetectionConfig(min_frames=1), DedupeConfig(),
                    (0, 0, 1000, 600), ReadableConfig(**readable))
 
@@ -135,7 +135,7 @@ def test_app_retries_only_when_certainly_not_pressed(tmp_path, error, calls):
     import time
 
     cfg = load_config(None, {"calibration_file": None, "mode": "auto", "zone": {"trigger_mode": "readable"},
-                             "readable": {"min_barcodes": 4, "observe_s": 0}, "ui": {"preview": False},
+                             "readable": {"min_barcodes": 4, "observe_s": 0, "force_capture": False}, "ui": {"preview": False},
                              "logging": {"dir": str(tmp_path), "snapshots": False}})
 
     def paced():

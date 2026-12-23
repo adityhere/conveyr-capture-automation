@@ -47,6 +47,12 @@ A barcode counts towards the best frame only if it was read in at least a fifth 
 frames of the observe phase, and the single sharpest frame is ignored, so one misread or one freak
 frame cannot set a target the label never reaches again.
 
+**Capture anyway** (`readable.force_capture`, on by default). Every label is captured `observe_s`
+after it is first seen, whatever its quality: unread, blurred, moving, partly in the zone, or
+captured before. It is captured once each time it is shown; it counts as gone after `rearm_gap_s`
+(2 s) without any barcode in view. The live picture check, the cooldown and the retry after a failed
+click still apply. With `force_capture: false` the stricter rules described here decide.
+
 **One identity per label.** A track is one label, not one place in the picture. When another label
 appears in the same place, the old track is closed and the new label gets its own id, so barcodes,
 best image and click result can never be mixed. The rule: a label's barcodes are those read in at

@@ -75,6 +75,9 @@ readable:
   required_prefixes: []          # e.g. [P, Q]: these must have been read
   cooldown_s: 3.0                # no capture for this long after one (time to change label);
                                  # a label that turns green meanwhile is captured right after
+  force_capture: true            # capture every label observe_s after it is first seen, once each time
+                                 # it is shown, even if unread, blurred or captured before.
+                                 # false = wait for the best frame, never capture a label twice
   observe_s: 4.0                 # watch the label this long and remember its best frame
                                  # (most barcodes green, then sharpest); 0 = capture at once
   match_ratio: 0.95              # then capture when the live frame is this sharp vs the best
@@ -176,7 +179,7 @@ trigger:
   button_auto_id: null
   button_control_type: Button
   button_index: null             # several buttons with the same name? see `find-button`
-  button_near_picture: true      # screen mode: only press a button under the camera picture
+  button_near_picture: true      # screen mode: only press a button near the camera picture
 
   # mouse method (relative to the window when window_title_re is set)
   click_x: null

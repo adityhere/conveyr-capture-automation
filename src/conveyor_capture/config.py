@@ -133,6 +133,10 @@ class ReadableConfig:
     # Once the live picture has shown no barcode for this long, forget the captured labels, so the
     # next label counts as a new item even if its barcodes are identical. 0 = never.
     rearm_gap_s: float = 2.0
+    # Capture every label observe_s after it is first seen, whatever its quality: barcodes unread,
+    # not sharp, moving, or already captured before. Once each time a label is shown. False = wait
+    # for a frame as good as the best one and never capture the same label twice.
+    force_capture: bool = True
 
 
 @dataclass

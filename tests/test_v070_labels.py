@@ -35,7 +35,8 @@ class Station:
 
     def __init__(self, **readable):
         self.tr = Tracker(ZoneConfig(trigger_mode="readable"), DetectionConfig(min_frames=1), DedupeConfig(),
-                          (0, 0, 1000, 700), ReadableConfig(**{"min_barcodes": 1, "stable_frames": 1, **readable}))
+                          (0, 0, 1000, 700), ReadableConfig(**{"min_barcodes": 1, "stable_frames": 1,
+                                             "force_capture": False, **readable}))
         self.t, self.events = 0.0, []
 
     def show(self, values, seconds, sharp=100.0, x=400, live=True, layout=None):
@@ -172,7 +173,7 @@ def test_each_image_matches_its_own_barcodes(tmp_path):
 
     cfg = load_config(None, {
         "calibration_file": None, "mode": "auto", "zone": {"trigger_mode": "readable"},
-        "readable": {"min_barcodes": 3, "observe_s": 1}, "ui": {"preview": False},
+        "readable": {"min_barcodes": 3, "observe_s": 1, "force_capture": False}, "ui": {"preview": False},
         "logging": {"dir": str(tmp_path), "snapshots": False},
         "best_image": {"output_dir": str(tmp_path / "ocr"), "sidecar_json": True}})
     summary = App(cfg, source=SyntheticSource(frames=frames()), trigger=LogOnlyTrigger()).run()

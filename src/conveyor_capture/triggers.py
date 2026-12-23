@@ -15,6 +15,7 @@ import subprocess
 import threading
 import time
 from abc import ABC, abstractmethod
+from functools import partial
 from typing import Callable, Optional
 
 from conveyor_capture.config import TriggerConfig
@@ -109,13 +110,14 @@ def select_button(candidates: list, title: Optional[str], auto_id: Optional[str]
 
 
 def button_near_picture(button: tuple, picture: dict) -> bool:
-    """Is the button (left, top, right, bottom) on or just under the camera picture
-    (dict with left, top, width, height)? That is where a camera window puts its button; a
-    same-named button elsewhere on the page (e.g. the one that opens the camera) is not."""
+    """Is the button (left, top, right, bottom) on, beside or just under the camera picture
+    (dict with left, top, width, height)? Camera windows often have black bars beside the
+    picture, with the button under one of them."""
     cx, cy = (button[0] + button[2]) / 2, (button[1] + button[3]) / 2
     left, top = picture["left"], picture["top"]
     right, bottom = left + picture["width"], top + picture["height"]
-    return left <= cx <= right and top <= cy <= bottom + 0.4 * picture["height"]
+    side = 0.25 * picture["width"]
+    return left - side <= cx <= right + side and top <= cy <= bottom + 0.4 * picture["height"]
 
 
 class UiaTrigger(Trigger):
@@ -129,6 +131,8 @@ class UiaTrigger(Trigger):
         self._button = None
         # Set by the app in screen mode: returns the screen area of the camera picture.
         self.picture_rect: Optional[Callable[[], Optional[dict]]] = None
+        # Set for each press: a last look, after the button was found (finding it takes a moment).
+        self.last_check: Optional[Callable[[], Optional[str]]] = None
 
     def _find_button(self):
         from conveyor_capture.winutil import find_window
@@ -154,7 +158,7 @@ class UiaTrigger(Trigger):
                 if picture and self.cfg.button_near_picture:
                     r = self._button.rectangle()
                     if not button_near_picture((r.left, r.top, r.right, r.bottom), picture):
-                        raise RuntimeError("the button is not under the camera picture (camera window "
+                        raise RuntimeError("the button is not near the camera picture (camera window "
                                            "closed?); not pressed")
                 return self._button
             except Exception as exc:
@@ -165,6 +169,9 @@ class UiaTrigger(Trigger):
 
     def fire(self) -> None:
         button = self._ready_button()
+        reason = self.last_check() if self.last_check else None
+        if reason:  # e.g. the camera window was closed: never press the page's own button then
+            raise NotPressed(f"cancelled: {reason}")
         try:
             # Press exactly once: an error here can come after the page already reacted.
             if hasattr(button, "invoke"):
@@ -260,6 +267,8 @@ class TriggerWorker:
                 reason = self.guard(context) if self.guard else None
                 if reason:
                     raise NotPressed(f"cancelled: {reason}")
+                if isinstance(self.trigger, UiaTrigger):
+                    self.trigger.last_check = partial(self.guard, context) if self.guard else None
                 self.trigger.fire()
                 result["fired"] = True
             except Exception as exc:

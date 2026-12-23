@@ -21,6 +21,7 @@ LABEL_B = ["PCC0402KRX7R7BB104", "Q10000", "1TLOT5521", "S77120035"]  # same par
 def make(**readable):
     # Most tests check other rules and capture at once; the observe tests set observe_s.
     readable.setdefault("observe_s", 0)
+    readable.setdefault("force_capture", False)
     return Tracker(ZoneConfig(trigger_mode="readable"), DetectionConfig(), DedupeConfig(),
                    ZONE, ReadableConfig(**readable))
 
@@ -109,7 +110,7 @@ def test_required_prefixes():
 
 def _station_cfg(tmp_path, **over):
     base = {"calibration_file": None, "zone": {"trigger_mode": "readable"},
-            "readable": {"min_barcodes": 4, "cooldown_s": 0.5, "observe_s": 0},
+            "readable": {"min_barcodes": 4, "cooldown_s": 0.5, "observe_s": 0, "force_capture": False},
             "logging": {"dir": str(tmp_path), "snapshots": False},
             "ui": {"preview": False}}
     base.update(over)
@@ -329,7 +330,9 @@ def test_button_near_picture():
 
     picture = {"left": 380, "top": 600, "width": 1460, "height": 570}      # camera picture
     assert button_near_picture((1683, 1220, 1840, 1275), picture)          # button in the window
-    assert not button_near_picture((1850, 1250, 1950, 1300), picture)      # page button beside it
+    # calibrated without the black bars: the button lies under the bar, right of the picture
+    assert button_near_picture((1683, 1220, 1840, 1275), {"left": 585, "top": 600, "width": 1075, "height": 570})
+    assert not button_near_picture((60, 1220, 160, 1275), {**picture, "left": 900, "width": 940})
     assert not button_near_picture((1683, 1500, 1840, 1550), picture)      # far below
 
 
@@ -348,7 +351,8 @@ def test_click_cancelled_when_label_gone(tmp_path):
 
 
 def test_station_real_images_observe_then_capture(tmp_path):
-    cfg = _station_cfg(tmp_path, readable={"min_barcodes": 4, "cooldown_s": 0.5, "observe_s": 2.0})
+    cfg = _station_cfg(tmp_path, readable={"min_barcodes": 4, "cooldown_s": 0.5, "observe_s": 2.0,
+                                          "force_capture": False})
     p = Pipeline(cfg)
     trig = []
     for frame, t in station_frames([LABEL_A, LABEL_B], still_frames=150):  # 5 s still each
