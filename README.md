@@ -1,11 +1,3 @@
-{mode: auto, source: {type: screen, screen: {window_title_re: "Jabil"}}, zone: {trigger_mode: readable}, readable: {min_barcodes: 1, stable_frames: 1, observe_s: 4, match_ratio: 0.95, cooldown_s: 3}, detection: {formats: [AllLinear, DataMatrix, QRCode], scale: 2.0, min_frames: 1}, trigger: {method: uia, button_title: "Scan sticker", button_index: 0, window_title_re: "Jabil"}}
-
-"C:\Program Files\ConveyorCapture\conveyor-capture.exe" --config "C:\ProgramData\ConveyorCapture\config.yaml" test-trigger
-
-"C:\Program Files\ConveyorCapture\conveyor-capture.exe" --config "C:\ProgramData\ConveyorCapture\config.yaml" calibrate
-
-"C:\Program Files\ConveyorCapture\conveyor-capture.exe" list-windows
-
 # Conveyor Capture Automation
 
 Automatic capture trigger for conveyor label photos. It watches the live view of the
